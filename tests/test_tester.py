@@ -528,15 +528,9 @@ class TesterUnitTests(unittest.TestCase):
         ilp32 = self.make_task("ilp32", data_model="ILP32")
         safety = self.make_task("safety", property_name="safety")
         cleanup = self.make_task("cleanup", property_name="cleanup")
-        overflow = self.make_task("overflow", property_name="overflow")
         self.assertTrue(tester.score_eligible(ilp32))
         self.assertTrue(tester.score_eligible(safety))
-        self.assertFalse(tester.score_eligible(cleanup))
-        self.assertFalse(tester.score_eligible(overflow))
-        unsupported = tester.unsupported_reason(overflow)
-        self.assertIsNotNone(unsupported)
-        assert unsupported is not None
-        self.assertIn("signed-integer overflow", unsupported[1])
+        self.assertTrue(tester.score_eligible(cleanup))
 
     def categorised(self, task, category):
         return tester.Task(

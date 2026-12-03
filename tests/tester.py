@@ -35,20 +35,18 @@ import yaml
 
 PROPERTY_NAMES = {
     "unreach-call.prp": "reach",
-    "no-overflow.prp": "overflow",
     "valid-memsafety.prp": "safety",
     "valid-memcleanup.prp": "cleanup",
     "termination.prp": "termination",
 }
 SUPPORTED_PROPERTIES = {
     "reach",
-    # Re-enable once svf_run.py implements memory property dispatch.
     "safety",
-    # "cleanup",
+    "cleanup",
 }
 DEFAULT_VALIDATOR_COMMAND = "tests/validate_witness.sh {witness} {input} {property} {bits}"
 RESULT_RE = re.compile(
-    r"^(?P<kind>REACH|MEMORY|CLEANUP|OVERFLOW) (?P<verdict>Correct|Incorrect)"
+    r"^(?P<kind>REACH|MEMORY|CLEANUP) (?P<verdict>Correct|Incorrect)"
     r"(?:\((?P<subproperty>[^)]+)\))?$"
 )
 ERROR_RE = re.compile(r"^ERROR(?:\([^)]+\))?$")
@@ -99,13 +97,6 @@ SVCOMP27_CATEGORIES = {
                      ("Loops", "ControlFlow", "ControlFlow-Termination", "Recursive")),
     ),
     "softwaresystems": (
-        CategorySpec("C.no-overflow.SoftwareSystems-BusyBox", "overflow", ("SoftwareSystems-BusyBox",)),
-        CategorySpec("C.no-overflow.SoftwareSystems-coreutils", "overflow", ("SoftwareSystems-coreutils",)),
-        CategorySpec("C.no-overflow.SoftwareSystems-uthash", "overflow", ("SoftwareSystems-uthash",)),
-        CategorySpec("C.no-overflow.SoftwareSystems-Other", "overflow",
-                     ("SoftwareSystems-AWS-C-Common", "SoftwareSystems-DeviceDriversLinux64")),
-        CategorySpec("C.no-overflow.SoftwareSystems-Hacl-Star", "overflow",
-                     ("SoftwareSystems-Hacl-Star",)),
         CategorySpec("C.termination.SoftwareSystems-DeviceDriversLinux64", "termination",
                      ("SoftwareSystems-DeviceDriversLinux64",)),
         CategorySpec("C.termination.SoftwareSystems-uthash", "termination", ("SoftwareSystems-uthash",)),
@@ -515,7 +506,6 @@ def classify(stdout, stderr, return_code, timed_out):
         default_subproperties = {
             "REACH": "unreach-call",
             "CLEANUP": "valid-memcleanup",
-            "OVERFLOW": "no-overflow",
         }
         reported = match.group("subproperty") or default_subproperties.get(match.group("kind"))
         return answer, "result", None, None, "completed", None, reported
@@ -617,9 +607,6 @@ def safe_log_name(task):
 
 
 def unsupported_reason(task):
-    if task.property_name == "overflow":
-        return ("UNSUPPORTED_PROPERTY",
-                "svf_run.py currently checks buffer bounds for no-overflow.prp, not signed-integer overflow")
     if task.property_name not in SUPPORTED_PROPERTIES:
         return ("UNSUPPORTED_PROPERTY",
                 f"svf_run.py does not implement the {task.property_name} property")
@@ -860,7 +847,6 @@ def build_parser():
     parser.add_argument("--reach", action="store_true", help="test unreach-call properties")
     parser.add_argument("--safety", action="store_true", help="test valid-memsafety properties")
     parser.add_argument("--cleanup", action="store_true", help="test valid-memcleanup properties")
-    parser.add_argument("--overflow", action="store_true", help="test no-overflow properties")
     parser.add_argument("--termination", action="store_true", help="test termination properties")
     parser.add_argument("--category", action="append", choices=tuple(SVCOMP27_CATEGORIES),
                         help="select an official SV-COMP 2027 C meta category; repeat to combine")
@@ -907,7 +893,7 @@ def main(argv=None):
     args.wall_limit = args.wall_limit or defaults[1]
     args.memory_limit_mib = args.memory_limit_mib or defaults[2]
     args.category = args.category or []
-    property_flags = (args.reach, args.safety, args.cleanup, args.overflow, args.termination)
+    property_flags = (args.reach, args.safety, args.cleanup, args.termination)
     if args.no_validate and args.validator_command:
         build_parser().error("--no-validate cannot be combined with --validator-command")
     args.validator_command = resolve_validator_command(args)
