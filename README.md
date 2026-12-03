@@ -121,6 +121,10 @@ with benchmark metadata, regardless of witness validation.
 
 Scoring uses the SV-COMP weights: correct true `+2`, correct false `+1`, false alarm `-16`, and
 missed violation `-32`. Unknowns, timeouts, crashes, and unsupported tasks score zero.
+If the benchmark specifies a memory subproperty for an expected false verdict, the tester also
+checks that the reported subproperty matches. A wrong or missing subproperty scores `-16` and
+counts as an incorrect verdict for accuracy; the expected and reported values are kept in
+`results.jsonl`. When no subproperty is specified, the tester compares only true/false verdicts.
 
 Witnesses are retained under `logs/`. Validation is reported per run in the `witness_validation`
 field but does not change the score. Note that SV-COMP itself awards no

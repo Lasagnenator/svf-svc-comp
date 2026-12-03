@@ -691,9 +691,15 @@ def run_task(task, args, logs_dir):
     peak_memory_mib = process.peak_memory_mib if process is not None else None
     answer, classification, error_code, error_message, termination_reason, signal_name, reported = classify(
         stdout, stderr, return_code, timed_out)
+    score = SCORE.get((task.expected, answer), 0)
+    if (task.property_name in {"safety", "cleanup"} and not task.expected
+            and answer == "false" and task.subproperty and reported != task.subproperty):
+        classification = "wrong_subproperty"
+        error_message = (f"expected memory subproperty {task.subproperty}, "
+                         f"reported {reported or 'none'}")
+        score = SCORE[(True, "false")]
     validation = validate_witness(
         task, answer, args, witness_path, input_paths, property_path)
-    score = SCORE.get((task.expected, answer), 0)
     log_path.write_text(
         f"command: {rerun}\ncwd: {yaml_dir}\nreturn_code: {return_code}\n"
         f"wall_seconds: {wall_seconds:.6f}\npeak_memory_mib: {peak_memory_mib}\n"
@@ -713,6 +719,14 @@ def run_task(task, args, logs_dir):
         wall_seconds=wall_seconds, peak_memory_mib=peak_memory_mib, error_code=error_code,
         error_message=error_message, log_path=str(log_path), rerun_command=rerun,
     )
+
+
+def result_outcome(result):
+    if result.answer == "unknown":
+        return result.classification
+    if result.classification == "wrong_subproperty":
+        return "wrong"
+    return "correct" if result.answer == str(result.expected).lower() else "wrong"
 
 
 def verdict_metrics(counts):
@@ -761,8 +775,7 @@ def summarize(results, population, selected, elapsed, interrupted=False):
         for status in ("confirmed", "unconfirmed", "not_required")
     }
     for result in results:
-        key = result.classification if result.answer == "unknown" else (
-            "correct" if result.answer == str(result.expected).lower() else "wrong")
+        key = result_outcome(result)
         counts[key] += 1
         category = result.category or result.property
         category_counts[category][key] += 1
@@ -1007,7 +1020,10 @@ def main(argv=None):
                 results.append(result)
                 stream.write(json.dumps(asdict(result)) + "\n")
                 stream.flush()
-                status = "OK" if result.answer == str(result.expected).lower() else result.classification.upper()
+                outcome = result_outcome(result)
+                status = ("OK" if outcome == "correct" else
+                          "WRONG_SUBPROPERTY" if result.classification == "wrong_subproperty"
+                          else outcome.upper())
                 memory = "peak RSS unavailable"
                 if result.peak_memory_mib is not None:
                     memory = f"{result.peak_memory_mib:.1f} MiB peak RSS"

@@ -728,6 +728,12 @@ answers = {
     'correct_false': 'REACH Incorrect',
     'wrong_false': 'REACH Incorrect',
     'wrong_true': 'REACH Correct',
+    'mem_match': 'MEMORY Incorrect(valid-deref)',
+    'mem_mismatch': 'MEMORY Incorrect(valid-free)',
+    'mem_missing': 'MEMORY Incorrect',
+    'mem_unspecified': 'MEMORY Incorrect(valid-free)',
+    'mem_missed': 'MEMORY Correct',
+    'cleanup_match': 'CLEANUP Incorrect',
 }
 print(answers[name])
 """)
@@ -793,6 +799,57 @@ print(answers[name])
         self.assertEqual(error["error_code"], "ERROR(AE)")
         self.assertIn("getElementIndex", error["error_message"])
         self.assertIn("getElementIndex", Path(error["log_path"]).read_text())
+
+    def test_memory_subproperties_affect_score_and_accuracy(self):
+        cases = {
+            "mem_match": ("valid-deref", "valid-deref", "result", 1),
+            "mem_mismatch": ("valid-deref", "valid-free", "wrong_subproperty", -16),
+            "mem_missing": ("valid-deref", None, "wrong_subproperty", -16),
+            "mem_unspecified": (None, "valid-free", "result", 1),
+            "mem_missed": ("valid-deref", None, "result", -32),
+            "cleanup_match": ("valid-memcleanup", "valid-memcleanup", "result", 1),
+        }
+        for name, (expected, _, _, _) in cases.items():
+            prop = "valid-memcleanup" if name.startswith("cleanup") else "valid-memsafety"
+            (self.properties / f"{prop}.prp").touch()
+            (self.group / f"{name}.c").write_text("int main(void) { return 0; }\n")
+            (self.group / f"{name}.yml").write_text(
+                "format_version: '2.0'\n"
+                f"input_files: '{name}.c'\n"
+                "properties:\n"
+                f"  - property_file: ../properties/{prop}.prp\n"
+                "    expected_verdict: false\n"
+                + (f"    subproperty: {expected}\n" if expected else "")
+                + "options:\n  data_model: LP64\n")
+
+        process = subprocess.run(
+            [sys.executable, str(TESTER_PATH), str(self.corpus), str(self.tool),
+             "--safety", "--cleanup", "--no-validate", "--results-dir", str(self.results)],
+            text=True, capture_output=True,
+        )
+        self.assertEqual(process.returncode, 0, process.stderr)
+        records = {Path(record["task_file"]).stem: record for record in map(
+            json.loads, (self.results / "results.jsonl").read_text().splitlines())}
+        self.assertEqual(records.keys(), cases.keys())
+        for name, (expected, reported, classification, score) in cases.items():
+            with self.subTest(name=name):
+                record = records[name]
+                self.assertEqual(record["answer"], "true" if name == "mem_missed" else "false")
+                self.assertEqual(record["subproperty"], expected)
+                self.assertEqual(record["reported_subproperty"], reported)
+                self.assertEqual(record["classification"], classification)
+                self.assertEqual(record["score"], score)
+                if classification == "wrong_subproperty":
+                    self.assertIn(f"expected memory subproperty {expected}, reported {reported or 'none'}",
+                                  record["error_message"])
+
+        summary = json.loads((self.results / "summary.json").read_text())
+        self.assertEqual(summary["score"], -61)
+        self.assertEqual(summary["counts"], {"correct": 3, "wrong": 3})
+        self.assertEqual(summary["verdict_metrics"]["overall"]["accuracy_percent"], 50.0)
+        self.assertEqual(summary["verdict_metrics"]["overall"]["coverage_percent"], 100.0)
+        self.assertEqual(summary["correct_answers"]["not_required_false"], 3)
+        self.assertEqual(process.stdout.count("WRONG_SUBPROPERTY"), 2)
 
     def test_dry_run_sampling_writes_replayable_manifest(self):
         process = subprocess.run(
