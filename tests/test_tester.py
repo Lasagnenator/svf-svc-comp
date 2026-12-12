@@ -27,6 +27,99 @@ ROOT = Path(__file__).resolve().parents[1]
 TESTER_PATH = ROOT / "tests" / "tester.py"
 
 
+class SharedStateTests(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec("pysvf"), "PySVF is not installed")
+    def test_selective_packing_round_trip_keeps_restored_state_hot(self):
+        code = """
+import sys
+from pysvf import AbstractState, AbstractValue, IntervalValue
+from shared_post_states import PostStateSnapshot, SharedPostTrace
+
+trace = SharedPostTrace(lambda node: True)
+trace.emergency = sys.maxsize
+trace.high_water = sys.maxsize
+state = AbstractState()
+address = state.getVirtualMemAddress(24)
+freed = state.getVirtualMemAddress(25)
+state[1] = AbstractValue(IntervalValue(2, 4))
+state.store(address, AbstractValue(IntervalValue(7)))
+state.addToFreedAddrs(freed)
+trace.freed_candidates.add(freed)
+for index in range(400):
+    trace[index] = state.clone()
+for _ in range(32):
+    trace.compact()
+assert not isinstance(dict.__getitem__(trace, 0), PostStateSnapshot)
+trace.high_water = 0
+for _ in range(32):
+    trace.compact()
+assert isinstance(dict.__getitem__(trace, 0), PostStateSnapshot)
+restored = trace[0]
+assert restored == state and restored.isFreedMem(freed)
+restored[1] = AbstractValue(IntervalValue(6))
+assert trace[1] == state
+for _ in range(32):
+    trace.compact()
+assert trace[0] is restored
+
+# Native store() cannot recreate a null-memory cell made by load().
+sentinel = state.clone()
+sentinel.load(AbstractState.getVirtualMemAddress(0))
+trace = SharedPostTrace(lambda node: True)
+trace.high_water = 0
+trace[0] = sentinel
+for index in range(1, 330):
+    trace[index] = state.clone()
+for _ in range(32):
+    trace.compact()
+assert trace[0] is sentinel
+assert isinstance(dict.__getitem__(trace, 1), PostStateSnapshot)
+"""
+        result = subprocess.run([sys.executable, "-c", code], cwd=ROOT,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(importlib.util.find_spec("pysvf"), "PySVF is not installed")
+    def test_offset_join_does_not_mutate_shared_predecessors(self):
+        # Keep SVF's native allocations out of the tester's parent process.
+        code = """
+from AbstractInterpretation import AbstractExecution, AbstractValue, IntervalValue
+from shared_aux_maps import SharedAuxMap
+
+first = SharedAuxMap()
+first[-1] = AbstractValue(IntervalValue(2))
+second = first.copy()
+second[-1] = AbstractValue(IntervalValue(3))
+merged = SharedAuxMap()
+merged.merge(first, AbstractExecution.joinPointerOffset)
+assert merged.shares_root(first)
+merged.merge(second, AbstractExecution.joinPointerOffset)
+assert first[-1].equals(AbstractValue(IntervalValue(2)))
+assert second[-1].equals(AbstractValue(IntervalValue(3)))
+assert merged[-1].equals(AbstractValue(IntervalValue(2, 3)))
+"""
+        result = subprocess.run([sys.executable, "-c", code], cwd=ROOT,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_copy_delete_and_merge_with_colliding_keys(self):
+        from shared_aux_maps import SharedAuxMap
+
+        original = SharedAuxMap()
+        original[-1] = 1
+        original[63] = 2
+        branch = original.copy()
+        self.assertEqual(branch.pop(-1), 1)
+        branch[127] = 3
+        branch[0] = 4
+
+        original.merge(branch, max)
+        self.assertEqual(len(original), 4)
+        self.assertEqual(original, {-1: 1, 63: 2, 127: 3, 0: 4})
+        self.assertEqual(branch, {63: 2, 127: 3, 0: 4})
+        self.assertIsNone(branch.pop(-1))
+
+
 class WitnessExportTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('clang-21'), 'clang-21 is not installed')
     def test_ast_uses_physical_positions_and_operator_kinds(self):

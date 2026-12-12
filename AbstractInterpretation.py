@@ -11,6 +11,8 @@ import pysvf
 from pysvf import IntervalValue, AddressValue, AbstractValue, AbstractState
 import sys
 from pysvf.enums import OpCode, Predicate
+from shared_aux_maps import SharedAuxMap
+from shared_post_states import SharedPostTrace
 
 from enum import Enum
 
@@ -517,7 +519,8 @@ class AbstractExecution:
         self.func_to_wto = {}
         self.recursive_funs = set()
         self.pre_abs_trace = {}
-        self.post_abs_trace = {}
+        self.post_abs_trace = SharedPostTrace(self._can_pack_post_state)
+        self.retired_post_nodes = set()
         self.ae_manager = pysvf.AbstractInterpretation.getAEInstance()
         self.buf_overflow_helper = AbstractExecutionHelper(self.svfir, self.ae_manager)
         self.assert_points = set()
@@ -543,11 +546,11 @@ class AbstractExecution:
         self.loop_stack_objects = {}
         self.scope_exit_objects = {}
 
-        # Used for tracking offsets for pointers
+        # Pointer offsets share immutable entries between node states.
         # This is because the current SVF architecture collapsed the array
         # So arry[10]; p = &array[2] and q = &p[3] will cause p, q and array to be the same Object ID
         # Cannot make p an ObjectID array + offset because it may cause address collision
-        self.pre_ptr_offset_trace = {}   # node -> {var_id: IntervalValue}
+        self.pre_ptr_offset_trace = {}   # node -> SharedAuxMap of AbstractValue offsets
         self.post_ptr_offset_trace = {}  # node -> {var_id: IntervalValue}
 
         # Pointer initialization is deliberately separate from AbstractValue.
@@ -655,9 +658,9 @@ class AbstractExecution:
         """Add an object's base address to SVF's coarse may-be-dead set."""
         if base_obj is None:
             return
-        abstract_state.addToFreedAddrs(
-            self.getVirtualMemAddress(base_obj.getId())
-        )
+        address = self.getVirtualMemAddress(base_obj.getId())
+        abstract_state.addToFreedAddrs(address)
+        self.post_abs_trace.freed_candidates.add(address)
 
     def nativeObjectMayBeDead(self, abstract_state, addr, base_obj) -> bool:
         """Query both an exact address and its base in SVF's native set."""
@@ -768,13 +771,13 @@ class AbstractExecution:
                         (source, destination), set()
                     ).update(loop_objects)
 
-    def joinPtrOffsetMaps(self, dst: Dict[int, pysvf.AbstractValue], src: Dict[int, pysvf.AbstractValue]):
-        """ Safely join dictionary-based offset traces """
-        for var_id, src_val in src.items():
-            if var_id not in dst:
-                dst[var_id] = src_val.clone()
-            else:
-                dst[var_id].join_with(src_val)
+    @staticmethod
+    def joinPointerOffset(old, incoming):
+        if old.equals(incoming):
+            return old
+        merged = old.clone()
+        merged.join_with(incoming)
+        return merged
 
     @staticmethod
     def joinPointerInit(lhs: PointerInit, rhs: PointerInit) -> PointerInit:
@@ -838,12 +841,11 @@ class AbstractExecution:
         self.pre_abs_trace[global_node] = self.post_abs_trace[global_node]
         self.post_abs_trace[global_node][0]  = AbstractValue(AddressValue(set()))
 
-        self.pre_lifetime_trace[global_node] = {}
-        self.post_lifetime_trace[global_node] = {}
+        self.pre_lifetime_trace[global_node] = SharedAuxMap()
+        self.post_lifetime_trace[global_node] = SharedAuxMap()
 
-        # Initialize the offset trace natively as standard Python dictionaries
-        self.pre_ptr_offset_trace[global_node] = {}
-        self.post_ptr_offset_trace[global_node] = {}
+        self.pre_ptr_offset_trace[global_node] = SharedAuxMap()
+        self.post_ptr_offset_trace[global_node] = SharedAuxMap()
         self.pre_pointer_init_trace[global_node] = {}
         self.post_pointer_init_trace[global_node] = {}
 
@@ -895,9 +897,52 @@ class AbstractExecution:
             self.visited.add(fun.getName())
 
         wto = self.func_to_wto.get(fun)
-        if wto:
+        if not wto:
+            return
+        if (fun.getName() == "main" and not fun.hasAddressTaken()
+                and fun not in self.recursive_funs and not self.call_site_stack):
+            self.handleMainWithRetirement(wto.components)
+        else:
             # Structurally delegate all traversal to the WTO components
             self.handleWtoComponents(wto.components)
+
+    def handleMainWithRetirement(self, components):
+        """Keep state through its final reader in main's top-level WTO schedule."""
+        positions = {}
+        witness_inputs = {edge.getSrcNode() for head in self.cycle_head_to_cycle
+                          for edge in head.getInEdges()}
+        for index, component in enumerate(components):
+            nodes = (self.collectCycleNodes(component) if isinstance(component, ICFGWTOCycle)
+                     else (component.node,))
+            positions.update((node, index) for node in nodes)
+
+        retire_after = {}
+        for node, position in positions.items():
+            if isinstance(node, (pysvf.CallICFGNode, pysvf.FunEntryICFGNode, pysvf.FunExitICFGNode)):
+                continue
+            if node in witness_inputs or node in self.cycle_head_to_cycle:
+                continue
+            consumers = [edge.getDstNode() for edge in node.getOutEdges()]
+            if any(consumer not in positions for consumer in consumers):
+                continue
+            last_use = max([position, *(positions[consumer] for consumer in consumers)])
+            retire_after.setdefault(last_use, []).append(node)
+
+        for index, component in enumerate(components):
+            self.handleWtoComponents((component,))
+            for node in retire_after.get(index, ()):
+                if self.post_abs_trace.pop(node, None) is not None:
+                    self.retired_post_nodes.add(node)
+                for trace in (self.pre_lifetime_trace, self.post_lifetime_trace,
+                              self.pre_ptr_offset_trace, self.post_ptr_offset_trace,
+                              self.pre_pointer_init_trace, self.post_pointer_init_trace,
+                              self.pre_alloc_count_trace, self.post_alloc_count_trace,
+                              self.node_to_alloc_state, self.skipped_states,
+                              self.skipped_lifetime_states, self.skipped_pointer_init_states,
+                              getattr(self, "skipped_ptr_offset_states", {}),
+                              getattr(self, "skipped_alloc_count_states", {}),
+                              getattr(self, "skipped_alloc_states", {})):
+                    trace.pop(node, None)
 
     """
     Get the next nodes of a given ICFG node.
@@ -974,8 +1019,16 @@ class AbstractExecution:
     Return false means the abstract state has reached a fixpoint or is infeasible
 
     """
+    def _can_pack_post_state(self, node):
+        return (not isinstance(node, (pysvf.CallICFGNode, pysvf.GlobalICFGNode))
+                and node not in self.cycle_head_to_cycle)
+
     def handleICFGNode(self, node: pysvf.ICFGNode):
-        is_feasible, self.pre_abs_trace[node] = self.mergeStatesFromPredecessors(node)
+        self.post_abs_trace.compact()
+        is_feasible, pre_state = self.mergeStatesFromPredecessors(node)
+        # Invariant export only reads pre-states at loop heads.
+        if node in self.cycle_head_to_cycle:
+            self.pre_abs_trace[node] = pre_state
 
         if isinstance(node, pysvf.CallICFGNode):
             callNode = node.asCall()
@@ -992,6 +1045,8 @@ class AbstractExecution:
         if not is_feasible:
             self.infeasible_nodes.add(node)
             self.post_abs_trace.pop(node, None)
+            if node in self.ae_manager:
+                self.ae_manager.getAbsState(node).clear()
             return False
 
         self.infeasible_nodes.discard(node)
@@ -1001,23 +1056,19 @@ class AbstractExecution:
         last_alloc_count = self.post_alloc_count_trace[node].copy() if node in self.post_alloc_count_trace else None
         last_pointer_init = self.post_pointer_init_trace.get(node, {}).copy()
 
-        last_ptr_offsets = None
-        if node in self.post_ptr_offset_trace:
-            last_ptr_offsets = {}
-            for k, v in self.post_ptr_offset_trace[node].items():
-                last_ptr_offsets[k] = v.clone()
+        last_ptr_offsets = self.post_ptr_offset_trace.get(node)
+        if last_ptr_offsets is not None:
+            last_ptr_offsets = last_ptr_offsets.copy()
 
-        self.post_abs_trace[node] = self.pre_abs_trace[node]
-        self.post_lifetime_trace[node] = self.pre_lifetime_trace.get(node, {}).copy()
+        self.post_abs_trace[node] = pre_state
+        self.post_lifetime_trace[node] = self.pre_lifetime_trace[node].copy()
         self.post_alloc_count_trace[node] = self.pre_alloc_count_trace.get(node, {}).copy()
         self.post_pointer_init_trace[node] = self.pre_pointer_init_trace.get(node, {}).copy()
 
-        self.post_ptr_offset_trace[node] = {}
-        for k, v in self.pre_ptr_offset_trace.get(node, {}).items():
-            self.post_ptr_offset_trace[node][k] = v.clone()
+        self.post_ptr_offset_trace[node] = self.pre_ptr_offset_trace[node].copy()
 
         try:
-            self.ae_manager.updateAbsState(node, self.pre_abs_trace[node])
+            self.ae_manager.updateAbsState(node, pre_state)
         except Exception:
             pass
 
@@ -1038,6 +1089,10 @@ class AbstractExecution:
         if isinstance(node, pysvf.CallICFGNode):
             self.handleCallSite(node)
 
+        # Native helpers have consumed this state. The post-state retained above
+        # seeds them again on the next visit.
+        self.ae_manager.getAbsState(node).clear()
+
         abs_unchanged = (last_as is not None and self.post_abs_trace[node] == last_as)
         lifetime_unchanged = (last_lifetime is not None and self.post_lifetime_trace[node] == last_lifetime)
         alloc_count_unchanged = (last_alloc_count is not None and self.post_alloc_count_trace[node] == last_alloc_count)
@@ -1048,7 +1103,7 @@ class AbstractExecution:
         ptr_offsets_unchanged = True
         if last_ptr_offsets is None or len(last_ptr_offsets) != len(self.post_ptr_offset_trace[node]):
             ptr_offsets_unchanged = False
-        else:
+        elif not last_ptr_offsets.shares_root(self.post_ptr_offset_trace[node]):
             for k, v in self.post_ptr_offset_trace[node].items():
                 old_v = last_ptr_offsets.get(k)
                 if old_v is None or not old_v.getInterval().equals(v.getInterval()):
@@ -1136,7 +1191,7 @@ class AbstractExecution:
 
     def handleMemoryCall(self, node: pysvf.CallICFGNode, fun_name: str):
         abstract_state = self.post_abs_trace.get(node)
-        ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+        ptr_offsets = self.post_ptr_offset_trace[node]
         parms = node.getActualParms()
 
         if abstract_state is not None and len(parms) >= 1:
@@ -1217,7 +1272,7 @@ class AbstractExecution:
     def handleLibcStringCall(self, node: pysvf.CallICFGNode, fun_name: str):
         """Model standard libc string, memory comparison, and integer conversion calls."""
         abstract_state = self.post_abs_trace.get(node)
-        ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+        ptr_offsets = self.post_ptr_offset_trace[node]
         parms = node.getActualParms()
         ret = node.getRetICFGNode()
         lhs_id = ret.getActualRet().getId() if (ret is not None and ret.getActualRet() is not None) else None
@@ -1364,12 +1419,12 @@ class AbstractExecution:
         """Nodes with no live path in: every incoming edge comes from an unreachable node.
         Starts from the infeasible nodes and propagates forward. Analysed nodes are excluded.
         """
-        unreachable = {node for node in self.infeasible_nodes
-                       if node not in self.post_abs_trace}
+        reached = self.post_abs_trace.keys() | self.retired_post_nodes
+        unreachable = self.infeasible_nodes - reached
         # Nodes with no in-edges are unreachable unless they're a walk start point.
         # Add them to the starting set, since propagation can't discover them.
         for node in self.icfg.getNodes():
-            if node in self.post_abs_trace or node in unreachable:
+            if node in reached or node in unreachable:
                 continue
             if isinstance(node, (pysvf.FunEntryICFGNode, pysvf.GlobalICFGNode)):
                 continue
@@ -1382,7 +1437,7 @@ class AbstractExecution:
             if isinstance(node, pysvf.CallICFGNode):
                 successors.append(node.getRetICFGNode())
             for dst in successors:
-                if dst is None or dst in self.post_abs_trace or dst in unreachable:
+                if dst is None or dst in reached or dst in unreachable:
                     continue
                 if self.isUnreachableGiven(dst, unreachable):
                     unreachable.add(dst)
@@ -1401,13 +1456,14 @@ class AbstractExecution:
     def finaliseGaps(self):
         """Turn the deferred orphans into gaps, keeping only those that are not proofs."""
         self.unreachable_nodes = self.computeUnreachableNodes()
+        reached = self.post_abs_trace.keys() | self.retired_post_nodes
         for block in self.orphan_nodes:
-            if block in self.post_abs_trace:
+            if block in reached:
                 continue  # a later iteration gave it a state after all
             if isinstance(block, pysvf.RetICFGNode) and block.getCallICFGNode() in self.unreachable_nodes:
                 continue
             pending = [edge.getSrcNode() for edge in block.getInEdges()
-                       if edge.getSrcNode() not in self.post_abs_trace
+                       if edge.getSrcNode() not in reached
                        and edge.getSrcNode() not in self.unreachable_nodes]
             if pending:
                 self.recordGap(f"node {block.getId()} has {len(pending)} "
@@ -1464,9 +1520,7 @@ class AbstractExecution:
             self.skipped_alloc_count_states = {}
         if not hasattr(self, "skipped_alloc_states"):
             self.skipped_alloc_states = {}
-        self.skipped_ptr_offset_states[ret] = {
-            k: v.clone() for k, v in self.post_ptr_offset_trace.get(node, {}).items()
-        }
+        self.skipped_ptr_offset_states[ret] = self.post_ptr_offset_trace[node].copy()
         self.skipped_alloc_count_states[ret] = (
             self.post_alloc_count_trace.get(node, {}).copy()
         )
@@ -1637,10 +1691,9 @@ class AbstractExecution:
             old_entry_lifetime = self.post_lifetime_trace.get(fun_entry, {}).copy() if fun_entry in self.post_lifetime_trace else None
             old_entry_alloc_count = self.post_alloc_count_trace.get(fun_entry, {}).copy() if fun_entry in self.post_alloc_count_trace else None
             old_entry_pointer_init = self.post_pointer_init_trace.get(fun_entry, {}).copy() if fun_entry in self.post_pointer_init_trace else None
-            old_entry_offsets = (
-                {k: v.clone() for k, v in self.post_ptr_offset_trace[fun_entry].items()}
-                if fun_entry in self.post_ptr_offset_trace else None
-            )
+            old_entry_offsets = self.post_ptr_offset_trace.get(fun_entry)
+            if old_entry_offsets is not None:
+                old_entry_offsets = old_entry_offsets.copy()
 
             # Fast-path: Only analyze the callee if the incoming state shifted across any domain
             is_feasible, merged_as = self.mergeStatesFromPredecessors(fun_entry)
@@ -1759,16 +1812,6 @@ class AbstractExecution:
         # disagreement means the object may or may not be freed
         return Lifetime.MAY_FREED
 
-    def joinLifetimeMaps(self, dst, src):
-        for obj_id, src_state in src.items():
-            if obj_id not in dst:
-                dst[obj_id] = src_state
-            else:
-                dst[obj_id] = self.joinLifetime(
-                    dst[obj_id],
-                    src_state
-                )
-
     """
     Join Allocation
     """
@@ -1822,13 +1865,14 @@ class AbstractExecution:
         abstract_state = pysvf.AbstractState()
 
         merged_alloc_state = {}
-        merged_lifetime = {}
+        merged_lifetime = SharedAuxMap()
         merged_alloc_count = {}
-        merged_ptr_offsets = {}
+        merged_ptr_offsets = SharedAuxMap()
         feasible_pointer_init_states = []
         preserved_caller_pointer_init = {}
 
         common_vars = None
+        first_feasible_state = None
 
         is_ret_node = isinstance(block, pysvf.RetICFGNode)
         call_node = block.getCallICFGNode() if is_ret_node else None
@@ -1847,17 +1891,23 @@ class AbstractExecution:
             if is_ret_node and src == call_node and callee_analyzed:
                 continue
 
+            if src in self.retired_post_nodes:
+                raise RuntimeError(f"Retired state {src.getId()} still needed by {block.getId()}")
+
             if src in self.post_abs_trace:
                 src_alloc = self.node_to_alloc_state.get(src, {})
-                src_lifetime = self.post_lifetime_trace.get(src, {}).copy()
+                src_lifetime = self.post_lifetime_trace.get(src, {})
                 src_alloc_count = self.post_alloc_count_trace.get(src, {})
-                src_ptr_offsets = self.post_ptr_offset_trace.get(src, {})
+                src_ptr_offsets = self.post_ptr_offset_trace[src]
                 src_pointer_init = self.post_pointer_init_trace.get(src, {})
 
-                src_state = self.post_abs_trace[src].clone()
-                for obj_id in self.scope_exit_objects.get((src, block), set()):
-                    if obj_id in src_lifetime:
-                        src_lifetime[obj_id] = Lifetime.MAY_FREED
+                src_state = self.post_abs_trace[src]
+                exiting_objects = self.scope_exit_objects.get((src, block))
+                if exiting_objects:
+                    src_lifetime = src_lifetime.copy()
+                    for obj_id in exiting_objects:
+                        if obj_id in src_lifetime:
+                            src_lifetime[obj_id] = Lifetime.MAY_FREED
 
                 edge_feasible = False
                 state_for_intersect = src_state
@@ -1865,27 +1915,29 @@ class AbstractExecution:
                 if isinstance(edge, pysvf.IntraCFGEdge):
                     if edge.getCondition():
                         tmp_es = src_state.clone()
-                        tmp_offsets = {k: v.clone() for k, v in src_ptr_offsets.items()}
-                        old_post_offsets = self.post_ptr_offset_trace.get(src)
+                        tmp_offsets = src_ptr_offsets.copy()
                         self.post_ptr_offset_trace[src] = tmp_offsets
 
-                        if self.isBranchFeasible(edge, tmp_es):
+                        try:
+                            feasible = self.isBranchFeasible(edge, tmp_es)
+                        finally:
+                            self.post_ptr_offset_trace[src] = src_ptr_offsets
+
+                        if feasible:
                             abstract_state.joinWith(tmp_es)
-                            self.joinPtrOffsetMaps(merged_ptr_offsets, tmp_offsets)
+                            merged_ptr_offsets.merge(tmp_offsets, self.joinPointerOffset)
                             in_edge_num += 1
                             edge_feasible = True
                             state_for_intersect = tmp_es
 
-                        if old_post_offsets is not None:
-                            self.post_ptr_offset_trace[src] = old_post_offsets
                     else:
                         abstract_state.joinWith(src_state)
-                        self.joinPtrOffsetMaps(merged_ptr_offsets, src_ptr_offsets)
+                        merged_ptr_offsets.merge(src_ptr_offsets, self.joinPointerOffset)
                         in_edge_num += 1
                         edge_feasible = True
                 else:
                     abstract_state.joinWith(src_state)
-                    self.joinPtrOffsetMaps(merged_ptr_offsets, src_ptr_offsets)
+                    merged_ptr_offsets.merge(src_ptr_offsets, self.joinPointerOffset)
                     in_edge_num += 1
                     edge_feasible = True
 
@@ -1893,14 +1945,15 @@ class AbstractExecution:
                     feasible_pointer_init_states.append(src_pointer_init.copy())
                     for obj_id, addr in src_alloc.items():
                         merged_alloc_state[obj_id] = addr
-                    self.joinLifetimeMaps(merged_lifetime, src_lifetime)
+                    merged_lifetime.merge(src_lifetime, self.joinLifetime)
                     self.joinAllocCountMaps(merged_alloc_count, src_alloc_count)
 
-                    cur_vars = set(state_for_intersect.getVarToVal().keys())
-                    if common_vars is None:
-                        common_vars = cur_vars
+                    if first_feasible_state is None:
+                        first_feasible_state = state_for_intersect
                     else:
-                        common_vars.intersection_update(cur_vars)
+                        if common_vars is None:
+                            common_vars = set(first_feasible_state.getVarToVal())
+                        common_vars.intersection_update(state_for_intersect.getVarToVal())
 
             elif edge.getSrcNode() not in self.infeasible_nodes:
                 unanalysed_preds += 1
@@ -1989,10 +2042,11 @@ class AbstractExecution:
             ).copy()
 
         if block in self.skipped_states:
+            if first_feasible_state is not None and common_vars is None:
+                common_vars = set(first_feasible_state.getVarToVal())
             abstract_state.joinWith(self.skipped_states[block])
-            self.joinLifetimeMaps(merged_lifetime, self.skipped_lifetime_states.get(block, {}))
-            if hasattr(self, "skipped_ptr_offset_states"):
-                self.joinPtrOffsetMaps(merged_ptr_offsets, self.skipped_ptr_offset_states.get(block, {}))
+            merged_lifetime.merge(self.skipped_lifetime_states[block], self.joinLifetime)
+            merged_ptr_offsets.merge(self.skipped_ptr_offset_states[block], self.joinPointerOffset)
             if hasattr(self, "skipped_alloc_count_states"):
                 self.joinAllocCountMaps(merged_alloc_count, self.skipped_alloc_count_states.get(block, {}))
             if hasattr(self, "skipped_alloc_states"):
@@ -2381,12 +2435,13 @@ class AbstractExecution:
             self.handleFunction(self.icfg.getFunEntryICFGNode(main_fun))
 
             self.finaliseGaps()
+            reached = self.post_abs_trace.keys() | self.retired_post_nodes
 
             # Filter out any bugs recorded on nodes that turned out to be infeasible after narrowing
             for key in ("bufferoverflow", "nulldereference", "invaliddereference", "useafterfree", "doublefree", "badfree"):
                 self.results[key] = [
                     n for n in self.results[key]
-                    if (n.getICFGNode() if isinstance(n, pysvf.SVFStmt) else n) in self.post_abs_trace
+                    if (n.getICFGNode() if isinstance(n, pysvf.SVFStmt) else n) in reached
                     and (n.getICFGNode() if isinstance(n, pysvf.SVFStmt) else n) not in self.infeasible_nodes
                 ]
 
@@ -2559,7 +2614,7 @@ class AbstractExecution:
                         self.alloc_size_trace[obj_id] = size_iv
 
         ## Tracking pointers offset
-        ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+        ptr_offsets = self.post_ptr_offset_trace[node]
         ptr_offsets[addr.getLHSVarID()] = AbstractValue(pysvf.IntervalValue(0, 0))
         self.setPointerInitState(
             node, addr.getLHSVarID(), PointerInit.INITIALIZED
@@ -2751,7 +2806,7 @@ class AbstractExecution:
     def updateStateOnCall(self, call: pysvf.CallPE):
         node = call.getICFGNode()
         abstract_state = self.post_abs_trace[node]
-        ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+        ptr_offsets = self.post_ptr_offset_trace[node]
 
         result = None
         result_offset = None
@@ -2802,7 +2857,7 @@ class AbstractExecution:
             return
 
         abstract_state = self.post_abs_trace[node]
-        ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+        ptr_offsets = self.post_ptr_offset_trace[node]
 
         rhs_id = ret.getRHSVarID()
         lhs_id = ret.getLHSVarID()
@@ -2823,7 +2878,7 @@ class AbstractExecution:
     def updateStateOnSelect(self, select: pysvf.SelectStmt):
         node = select.getICFGNode()
         abstract_state = self.post_abs_trace[node]
-        ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+        ptr_offsets = self.post_ptr_offset_trace[node]
 
         res = select.getResId()
         tval = select.getTrueValue().getId()
@@ -2979,7 +3034,7 @@ class AbstractExecution:
         node = gep.getICFGNode()
         lhs = gep.getLHSVarID()
         rhs = gep.getRHSVarID()
-        ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+        ptr_offsets = self.post_ptr_offset_trace[node]
 
         if increment is None:
             increment = self._getGepByteOffset(gep)
@@ -2999,7 +3054,7 @@ class AbstractExecution:
         rhs = load.getRHSVarID()
 
         abstract_state = self.post_abs_trace[node]
-        ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+        ptr_offsets = self.post_ptr_offset_trace[node]
 
         # Loading an integer: result has no pointer offset.
         if not loaded.isAddr():
@@ -3059,7 +3114,7 @@ class AbstractExecution:
             abstract_state[lhs] = pysvf.AbstractValue(
                 pysvf.IntervalValue.top()
             )
-            self.post_ptr_offset_trace.setdefault(node, {})[lhs] = (
+            self.post_ptr_offset_trace[node][lhs] = (
                 pysvf.AbstractValue(pysvf.IntervalValue.top())
             )
             return
@@ -3100,7 +3155,7 @@ class AbstractExecution:
     def updateStateOnStore(self, store: pysvf.StoreStmt):
         node = store.getICFGNode()
         abstract_state = self.post_abs_trace[node]
-        ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+        ptr_offsets = self.post_ptr_offset_trace[node]
 
         lhs = store.getLHSVarID() # Memory location
         rhs = store.getRHSVarID() # Value being stored
@@ -3223,7 +3278,7 @@ class AbstractExecution:
         try:
             node = binary.getICFGNode()
             abstract_state = self.post_abs_trace[node]
-            ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+            ptr_offsets = self.post_ptr_offset_trace[node]
             lhs = binary.getResId()
             op1 = binary.getOpVar(0)
             op2 = binary.getOpVar(1)
@@ -3400,7 +3455,7 @@ class AbstractExecution:
     def updateStateOnCopy(self, copy: pysvf.CopyStmt):
         node = copy.getICFGNode()
         abstract_state = self.post_abs_trace[node]
-        ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+        ptr_offsets = self.post_ptr_offset_trace[node]
 
         lhs = copy.getLHSVarID()
         rhs = copy.getRHSVarID()
@@ -3438,7 +3493,7 @@ class AbstractExecution:
     def updateStateOnPhi(self, phi: pysvf.PhiStmt):
         node = phi.getICFGNode()
         abstract_state = self.post_abs_trace[node]
-        ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+        ptr_offsets = self.post_ptr_offset_trace[node]
 
         lhs = phi.getResId()
         result = None
@@ -3736,7 +3791,7 @@ class AbstractExecution:
 
         elif func_name in ["malloc", "calloc", "realloc", "alloca", "__builtin_alloca"]:
             abstract_state = self.post_abs_trace[extCallNode]
-            ptr_offsets = self.post_ptr_offset_trace.setdefault(extCallNode, {})
+            ptr_offsets = self.post_ptr_offset_trace[extCallNode]
             if func_name == "realloc" and extCallNode.getActualParms():
                 old_arg_id = extCallNode.getArgument(0).getId()
                 old_arg_val = abstract_state[old_arg_id]
@@ -3845,7 +3900,7 @@ class AbstractExecution:
             abstract_state = self.post_abs_trace[extCallNode]
             lifetime_state = self.post_lifetime_trace[extCallNode]
             alloc_count_state = self.post_alloc_count_trace[extCallNode]
-            ptr_offsets = self.post_ptr_offset_trace.setdefault(extCallNode, {})
+            ptr_offsets = self.post_ptr_offset_trace[extCallNode]
 
             arg_id = extCallNode.getArgument(0).getId()
             arg_val = abstract_state[arg_id]
@@ -4076,8 +4131,7 @@ class AbstractExecution:
 
             pre_iteration_ptr_offsets = {}
             if iteration > 0 and head in self.post_ptr_offset_trace:
-                for k, v in self.post_ptr_offset_trace[head].items():
-                    pre_iteration_ptr_offsets[k] = v.clone()
+                pre_iteration_ptr_offsets = self.post_ptr_offset_trace[head].copy()
 
             # 2. Evaluate head node
             self.handleICFGNode(head)
@@ -4098,7 +4152,6 @@ class AbstractExecution:
                     if iteration >= widen_delay:
                         # --- WIDENING PHASE ---
                         self.post_abs_trace[head] = self.widenLoopState(pre_iteration_as, cur_iteration_as, thresholds)
-                        self.ae_manager.updateAbsState(head, self.post_abs_trace[head])
 
                         ptr_stable = (len(pre_iteration_ptr_offsets) == len(cur_iteration_ptr_offsets))
 
@@ -4149,7 +4202,6 @@ class AbstractExecution:
                 else:
                     # --- NARROWING PHASE ---
                     self.post_abs_trace[head] = pre_iteration_as.narrowing(cur_iteration_as)
-                    self.ae_manager.updateAbsState(head, self.post_abs_trace[head])
 
                     ptr_stable = (len(pre_iteration_ptr_offsets) == len(cur_iteration_ptr_offsets))
                     for vid, cur_val in list(cur_iteration_ptr_offsets.items()):
