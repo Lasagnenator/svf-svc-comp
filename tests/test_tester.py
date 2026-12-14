@@ -357,7 +357,7 @@ class WitnessExportTests(unittest.TestCase):
         program = (
             '#include <stdlib.h>\n'
             'int main() {\n'
-            '  int *p = malloc(sizeof(int));\n'
+            '  int *p = malloc(sizeof(int)); if (!p) abort();\n'
             '  free(p);\n'
             '  *p = 1;\n'
             '  return 0;\n'
