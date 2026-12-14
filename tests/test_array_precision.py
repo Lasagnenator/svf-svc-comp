@@ -221,6 +221,51 @@ int main(void) {
             self.assertRegex(log, r"AE feasible reach_error nodes\s*:\s*\[\d+")
             self.assertIn("Coverage gaps recorded: 0", log)
 
+    def test_backwards_byte_gep_does_not_prune_list_sentinel_exit(self):
+        for offset in ("(unsigned long)&((struct entry *)0)->link",
+                       "__builtin_offsetof(struct entry, link)"):
+            with self.subTest(offset=offset):
+                verdict, log = self.run_reachability(f"""
+void reach_error(void) {{}}
+struct list {{ struct list *next; }};
+struct entry {{ int value; struct list link; }};
+struct list head = {{ &head }};
+
+int contains(void) {{
+    struct list *link = head.next;
+    struct entry *entry = (void *)((char *)link - {offset});
+    while (&entry->link != &head) {{
+        if (entry->value) return 1;
+        link = entry->link.next;
+        entry = (void *)((char *)link - {offset});
+    }}
+    return 0;
+}}
+
+int main(void) {{
+    if (!contains()) reach_error();
+}}
+""")
+                self.assert_reachability_verdict(verdict, log, reachable=True)
+                if verdict == "Unknown":
+                    self.assertRegex(log, r"AE feasible reach_error nodes\s*:\s*\[\d+")
+
+    def test_unknown_store_forgets_memory_without_a_coverage_gap(self):
+        verdict, log = self.run_reachability("""
+void reach_error(void) {}
+int main(void) {
+    unsigned char bytes[2];
+    bytes[0] = 0;
+    unsigned char *p = &bytes[1];
+    p[-1] = 1;
+    if (bytes[0] != 0) reach_error();
+}
+""")
+        self.assert_reachability_verdict(verdict, log, reachable=True)
+        if verdict == "Unknown":
+            self.assertRegex(log, r"AE feasible reach_error nodes\s*:\s*\[\d+")
+            self.assertIn("Coverage gaps recorded: 0", log)
+
     def test_branch_does_not_narrow_other_objects_at_the_same_allocation_site(self):
         source = """
 extern void *malloc(unsigned long);

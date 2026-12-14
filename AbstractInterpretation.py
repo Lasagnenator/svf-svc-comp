@@ -1011,6 +1011,19 @@ class AbstractExecution:
                     bases[base_id] = displacement
 
         self._checkExternalBufferAccess(node, pointer.getId(), length)
+        self.forgetMemory(node, None if unknown_destination else bases, length)
+        self.resumeAfterUnanalysedCall(node)
+
+    # Reserve the unknown address key for writes that could initialize a cell
+    # which has no entry in the memory map yet.
+    UNKNOWN_MEMORY_WRITE = -pysvf.BlackHoleObjAddr
+
+    def forgetMemory(self, node, bases=None, length=None):
+        """Forget affected memory cells; an unknown destination may alias any mutable cell."""
+        state = self.post_abs_trace[node]
+        offsets = self.post_ptr_offset_trace[node]
+        if bases is None:
+            self.setPointerInitState(node, self.UNKNOWN_MEMORY_WRITE, PointerInit.MAYBE_INITIALIZED)
         for obj_id, value in state.getLocToVal().items():
             obj = self.svfir.getGNode(obj_id)
             if not isinstance(obj, (pysvf.BaseObjVar, pysvf.GepObjVar)):
@@ -1018,11 +1031,11 @@ class AbstractExecution:
             base = self.svfir.getBaseObject(obj_id)
             if base is None or base.isConstDataOrConstGlobal():
                 continue
-            if not unknown_destination and (base.getId() not in bases or not self.nondetWriteOverlaps(
+            if bases is not None and (base.getId() not in bases or not self.nondetWriteOverlaps(
                     obj, base, bases[base.getId()], length)):
                 continue
 
-            if value.isAddr() or obj.getType().isPointerTy():
+            if value.isAddr() or self.isPointerTyped(obj):
                 # A partial or conditional write may preserve an old target.
                 addresses = {pysvf.NullMemAddr, pysvf.BlackHoleObjAddr}
                 if value.isAddr():
@@ -1040,7 +1053,6 @@ class AbstractExecution:
             for key in {-address, canonical_key}:
                 if reset.isAddr() or key in offsets:
                     offsets[key] = AbstractValue(IntervalValue.top())
-        self.resumeAfterUnanalysedCall(node)
 
     def nondetWriteOverlaps(self, obj, base, displacement, length):
         if displacement is None or self.intervalIsEmpty(displacement) or self.intervalIsEmpty(length):
@@ -2828,6 +2840,24 @@ class AbstractExecution:
 
         return self.ae_manager.getGepByteOffset(gep)
 
+    def backwardByteOffset(self, gep, state):
+        """Return a byte displacement that SVF's field-index lookup would clamp."""
+        try:
+            src = gep.getSrcPointeeType()
+        except RuntimeError:
+            return None  # Synthetic GEPs may lack a source pointee type.
+        if src is None or not src.isIntegerType() or src.getByteSize() != 1:
+            return None
+        indices = gep.getOffsetVarAndGepTypePairVec()
+        if len(indices) != 1:
+            return None
+        index = self._resolveIntervalOperand(state, indices[0][0])
+        if index is None or not index.is_int() or self.intervalIsEmpty(index):
+            return IntervalValue.top()
+        if index.lb() < pysvf.BoundedInt(0):
+            return index
+        return None
+
     def _getCanonicalMemObjId(self, abstract_state: pysvf.AbstractState, addr: int) -> int:
         """Resolve a virtual memory address to a canonical memory object ID for offset tracking."""
         try:
@@ -2935,10 +2965,17 @@ class AbstractExecution:
             )
             return
 
-        self.ae_manager.updateAbsState(node, abstract_state)
+        base = abstract_state.getVar(rhs)
+        backwards = self.backwardByteOffset(gep, abstract_state)
+        if backwards is not None or pysvf.BlackHoleObjAddr in base.getAddrs():
+            # A clamped field ID cannot establish the target of a backwards
+            # pointer step. Preserve both outcomes of a later comparison.
+            abstract_state[lhs] = AbstractValue(AddressValue({pysvf.NullMemAddr, pysvf.BlackHoleObjAddr}))
+            displacement = backwards if backwards is not None else IntervalValue.top()
+            self.updatePointerOffsetOnGep(gep, displacement)
+            return
 
-        # Compute this once.  Synthetic ExternalAPI GEPs have no pointee type,
-        # so the helper returns Top and deliberately avoids SVF's aborting API.
+        self.ae_manager.updateAbsState(node, abstract_state)
         offset = self._getGepByteOffset(gep)
 
         # Create SVF's symbolic address for the derived pointer.
@@ -2950,7 +2987,6 @@ class AbstractExecution:
 
         if len(gep_addresses) == 0:
             # Fallback to the RHS base addresses when C++ getGepObjAddrs returns empty
-            base = abstract_state.getVar(rhs)
             if not offset.is_zero() and any(addr == 0 or abstract_state.isNullMem(addr)
                                             for addr in base.getAddrs()):
                 # With no symbolic target, a nonzero offset from null is not
@@ -2991,8 +3027,13 @@ class AbstractExecution:
 
         if abstract_state.getVar(lhs).isAddr():
             value = abstract_state[rhs]
-            needs_weak = self.needsWeakUpdate(abstract_state, abstract_state[lhs].getAddrs())
             target_addrs = list(abstract_state[lhs].getAddrs())
+            if pysvf.BlackHoleObjAddr in target_addrs:
+                # The write may hit any mutable cell and may overlap only part
+                # of it, so joining the RHS into a single symbolic cell is unsafe.
+                self.forgetMemory(node)
+                return
+            needs_weak = self.needsWeakUpdate(abstract_state, target_addrs)
 
             if self.nondet_cell_ranges is not None:
                 offset = ptr_offsets.get(lhs)
@@ -3261,7 +3302,8 @@ class AbstractExecution:
                         states.append(
                             PointerInit.INITIALIZED
                             if obj_id in abstract_state.getLocToVal()
-                            else PointerInit.UNINITIALIZED
+                            else self.post_pointer_init_trace.get(node, {}).get(
+                                self.UNKNOWN_MEMORY_WRITE, PointerInit.UNINITIALIZED)
                         )
             if states:
                 loaded_init = states[0]
@@ -3272,8 +3314,10 @@ class AbstractExecution:
         self.checkMemorySafety(node, rhs)
         self.checkBufferOverflow(node, rhs, self.accessWidth(load.getLHSVar()))
 
-        # Invalid/non-pointer RHS: conservatively make result unknown
-        if not abstract_state.getVar(rhs).isAddr():
+        # SVF cannot supply the value of a cell at an unknown address, even
+        # if the same pointer also has a known symbolic target.
+        pointer = abstract_state.getVar(rhs)
+        if not pointer.isAddr() or pysvf.BlackHoleObjAddr in pointer.getAddrs():
             abstract_state[lhs] = pysvf.AbstractValue(pysvf.IntervalValue.top())
             self.setPointerInitState(node, lhs, loaded_init)
             return
@@ -3324,6 +3368,13 @@ class AbstractExecution:
 
         rhs_val = abstract_state.getVar(rhs)
         kind = copy.getCopyKind()
+        if kind == CopyKind.PTRTOINT and self.isNullRelativeCast(copy):
+            # SVF's field offsets can omit alignment padding, so this cast
+            # yields an unknown integer rather than a symbolic pointer or an
+            # exact byte count based on the SVF layout.
+            abstract_state[lhs] = AbstractValue(IntervalValue.top())
+            ptr_offsets.pop(lhs, None)
+            return
         if kind in (CopyKind.ZEXT, CopyKind.SEXT, CopyKind.TRUNC) and rhs_val.isInterval():
             abstract_state[lhs] = AbstractValue(self.integerCastInterval(copy, kind, rhs_val.getInterval()))
         elif not (copy.isZext() or copy.isSext() or copy.isValueCopy()) and rhs_val.isInterval():
@@ -3346,6 +3397,13 @@ class AbstractExecution:
         self.setPointerInitState(
             node, lhs, self.pointerInitState(node, rhs)
         )
+
+    @staticmethod
+    def isNullRelativeCast(copy):
+        """Recognize ptrtoint of a null-based GEP, as used in offsetof macros."""
+        edges = copy.getRHSVar().getInEdges()
+        return (len(edges) == 1 and isinstance(edges[0], pysvf.GepStmt)
+                and edges[0].getRHSVar().isConstNullPtrValVar())
 
 
     def updateStateOnPhi(self, phi: pysvf.PhiStmt):
