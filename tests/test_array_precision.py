@@ -84,6 +84,63 @@ int main(void) {
 """)
         self.assertEqual(verdict, "REACH Correct", log)
 
+    def test_integer_promotions_preserve_high_bits(self):
+        verdict, log = self.run_reachability("""
+void reach_error(void) {}
+int main(void) {
+    unsigned char byte = 255;
+    int negative = -1;
+    unsigned long long wide = 1;
+    if ((int)byte != 255 || !(negative < byte) || negative < wide) reach_error();
+}
+""")
+        self.assertEqual(verdict, "REACH Correct", log)
+
+    def test_integer_truncation_uses_exact_bit_width(self):
+        verdict, log = self.run_reachability("""
+void reach_error(void) {}
+int main(void) {
+    unsigned value = 257;
+    unsigned char byte = value;
+    if (byte != 1) reach_error();
+
+    value = 197;
+    unsigned _BitInt(7) a = value;
+    signed _BitInt(7) b = value;
+    if ((unsigned)a != 69 || (int)b != -59) reach_error();
+}
+""")
+        self.assertEqual(verdict, "REACH Correct", log)
+
+    def test_signed_comparison_reinterprets_unsigned_arithmetic_result(self):
+        for condition, reachable in (("(int)u < 0", True), ("(int)u >= 0", False)):
+            with self.subTest(condition=condition):
+                verdict, log = self.run_reachability(f"""
+void reach_error(void) {{}}
+int main(void) {{
+    unsigned u = 0x7fffffffU;
+    ++u;
+    if ({condition}) reach_error();
+}}
+""")
+                self.assert_reachability_verdict(verdict, log, reachable=reachable)
+
+    def test_signed_branches_narrow_values_on_both_sides_of_sign_bit(self):
+        verdict, log = self.run_reachability("""
+extern int __VERIFIER_nondet_int(void);
+void reach_error(void) {}
+int main(void) {
+    unsigned u = __VERIFIER_nondet_int() ? 0x7ffffffdU : 0x7fffffffU;
+    u += 2;
+    if ((int)u < 0) {
+        if (u <= 0x7fffffffU) reach_error();
+    } else if (u > 0x7fffffffU) {
+        reach_error();
+    }
+}
+""")
+        self.assertEqual(verdict, "REACH Correct", log)
+
     def test_unsigned_loop_can_reach_high_bit_value(self):
         verdict, log = self.run_reachability("""
 void reach_error(void) {}

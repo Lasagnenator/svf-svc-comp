@@ -10,7 +10,7 @@ from util import *
 import pysvf
 from pysvf import IntervalValue, AddressValue, AbstractValue, AbstractState
 import sys
-from pysvf.enums import OpCode, Predicate
+from pysvf.enums import CopyKind, OpCode, Predicate
 from shared_aux_maps import SharedAuxMap
 from shared_post_states import SharedPostTrace
 
@@ -524,6 +524,8 @@ class AbstractExecution:
         self.ae_manager = pysvf.AbstractInterpretation.getAEInstance()
         self.buf_overflow_helper = AbstractExecutionHelper(self.svfir, self.ae_manager)
         self.assert_points = set()
+        self.integer_cmp_moduli = {}
+        self.integer_cast_moduli = {}
         self.widen_delay = 3
         self.addressMask = 0x7f000000
         self.flippedAddressMask = (self.addressMask^0xffffffff)
@@ -2214,6 +2216,13 @@ class AbstractExecution:
     }
     UNSIGNED_ICMP = {Predicate.ICMP_ULT, Predicate.ICMP_ULE,
                      Predicate.ICMP_UGT, Predicate.ICMP_UGE}
+    SIGNED_ICMP = {Predicate.ICMP_SLT, Predicate.ICMP_SLE,
+                   Predicate.ICMP_SGT, Predicate.ICMP_SGE}
+    ORDERED_ICMP = SIGNED_ICMP | UNSIGNED_ICMP
+    STRICT_ICMP = {Predicate.ICMP_SLT, Predicate.ICMP_SGT,
+                   Predicate.ICMP_ULT, Predicate.ICMP_UGT}
+    GREATER_ICMP = {Predicate.ICMP_SGT, Predicate.ICMP_SGE,
+                    Predicate.ICMP_UGT, Predicate.ICMP_UGE}
 
     @staticmethod
     def intervalIsEmpty(iv: pysvf.IntervalValue) -> bool:
@@ -2337,12 +2346,10 @@ class AbstractExecution:
         if self.intervalIsEmpty(i0) or self.intervalIsEmpty(i1):
             return True
 
-        # Unsigned order only agrees with signed order when both sides are non-negative.
-        zero = pysvf.BoundedInt(0)
-        if predicate in self.UNSIGNED_ICMP and not (i0.lb() >= zero and i1.lb() >= zero):
-            return True
-
-        refined_pair = self.refineIntervalPair(predicate, i0, i1)
+        if predicate in self.ORDERED_ICMP:
+            refined_pair = self.refineIntegerOrder(cmp, predicate, i0, i1)
+        else:
+            refined_pair = self.refineIntegerEquality(cmp, predicate, i0, i1)
         if refined_pair is None:
             return True
         r0, r1 = refined_pair
@@ -2750,18 +2757,138 @@ class AbstractExecution:
             size_iv = pysvf.IntervalValue(zero, size_iv.ub())
         return size_iv
 
-    def unsignedCompare(self, predicate, lhs, rhs):
-        """Unsigned compare over signed intervals; only decidable when both sides are non-negative."""
-        zero = pysvf.BoundedInt(0)
-        if not (lhs.lb() >= zero and rhs.lb() >= zero):
+    def integerCmpModulus(self, cmp):
+        res_id = cmp.getResId()
+        if res_id not in self.integer_cmp_moduli:
+            # PySVF exposes the allocation size of a type, not its LLVM bit
+            # width. For example, i1 and i8 both occupy a byte.
+            match = re.search(r"= icmp \w+ i([1-9][0-9]*)\b", cmp.getRes().toString())
+            width = int(match[1]) if match else 0
+            self.integer_cmp_moduli[res_id] = 1 << width if 0 < width <= 64 else None
+        return self.integer_cmp_moduli[res_id]
+
+    @staticmethod
+    def integerResidueRanges(interval, modulus, bias=0):
+        """At most two sorted ranges of residues, with an optional sign-bit bias."""
+        lower, upper = interval.lb(), interval.ub()
+        if not lower.is_infinity and not upper.is_infinity:
+            low, high = int(lower) + bias, int(upper) + bias
+            first_period, first = divmod(low, modulus)
+            last_period, last = divmod(high, modulus)
+            if first_period == last_period:
+                return ((first, last),)
+            if high - low < modulus - 1:
+                return ((0, last), (first, modulus - 1))
+        return ((0, modulus - 1),)
+
+    @staticmethod
+    def restrictIntegerInterval(interval, modulus, minimum, maximum, bias=0):
+        """Narrow the original interval to the hull of the allowed residues."""
+        if minimum > maximum:
+            return IntervalValue.bottom()
+        lower, upper = interval.lb(), interval.ub()
+        first = None
+        last = None
+        if not lower.is_infinity:
+            period, residue = divmod(int(lower) + bias, modulus)
+            first = (period * modulus + max(residue, minimum) if residue <= maximum
+                     else (period + 1) * modulus + minimum)
+            first -= bias
+        if not upper.is_infinity:
+            period, residue = divmod(int(upper) + bias, modulus)
+            last = (period * modulus + min(residue, maximum) if residue >= minimum
+                    else (period - 1) * modulus + maximum)
+            last -= bias
+        if first is not None and last is not None and first > last:
+            return IntervalValue.bottom()
+        # PySVF cannot store an endpoint outside the signed 64-bit domain.
+        if first is not None and first < 1 << 63:
+            lower = pysvf.BoundedInt(first)
+        if last is not None and last >= -(1 << 63):
+            upper = pysvf.BoundedInt(last)
+        return IntervalValue(lower, upper)
+
+    def refineIntegerOrder(self, cmp, predicate, lhs, rhs):
+        modulus = self.integerCmpModulus(cmp)
+        if modulus is None or not (lhs.is_int() and rhs.is_int()):
+            return None
+        bias = modulus // 2 if predicate in self.SIGNED_ICMP else 0
+        reverse = predicate in self.GREATER_ICMP
+        if reverse:
+            lhs, rhs = rhs, lhs
+        strict = predicate in self.STRICT_ICMP
+        lo = self.integerResidueRanges(lhs, modulus, bias)[0][0]
+        hi = self.integerResidueRanges(rhs, modulus, bias)[-1][1]
+        left = self.restrictIntegerInterval(lhs, modulus, 0, hi - strict, bias)
+        right = self.restrictIntegerInterval(rhs, modulus, lo + strict, modulus - 1, bias)
+        return (right, left) if reverse else (left, right)
+
+    def integerOrder(self, cmp, predicate, lhs, rhs):
+        modulus = self.integerCmpModulus(cmp)
+        if (modulus is None or not (lhs.is_int() and rhs.is_int())
+                or self.intervalIsEmpty(lhs) or self.intervalIsEmpty(rhs)):
             return IntervalValue(0, 1)
-        if predicate == Predicate.ICMP_UGT:
-            return (lhs > rhs)
-        if predicate == Predicate.ICMP_UGE:
-            return (lhs >= rhs)
-        if predicate == Predicate.ICMP_ULT:
-            return (lhs < rhs)
-        return (lhs <= rhs)
+        # Rotating the residues by the sign bit puts signed values in order.
+        bias = modulus // 2 if predicate in self.SIGNED_ICMP else 0
+        if predicate in self.GREATER_ICMP:
+            lhs, rhs = rhs, lhs
+        strict = predicate in self.STRICT_ICMP
+        left = self.integerResidueRanges(lhs, modulus, bias)
+        right = self.integerResidueRanges(rhs, modulus, bias)
+        lo0, hi0 = left[0][0], left[-1][1]
+        lo1, hi1 = right[0][0], right[-1][1]
+        return IntervalValue(int(hi0 + strict <= lo1), int(lo0 + strict <= hi1))
+
+    def equalityModulus(self, cmp, lhs, rhs):
+        """Use ordinary interval equality where distinct integers cannot alias modulo the width."""
+        if not (lhs.is_int() and rhs.is_int()):
+            return None
+        modulus = self.integerCmpModulus(cmp)
+        if modulus is None:
+            return None
+        lower, upper = min(lhs.lb(), rhs.lb()), max(lhs.ub(), rhs.ub())
+        if not lower.is_infinity and not upper.is_infinity and int(upper) - int(lower) < modulus:
+            return None
+        return modulus
+
+    def integerEquality(self, cmp, predicate, lhs, rhs):
+        equal = predicate == Predicate.ICMP_EQ
+        if self.intervalIsEmpty(lhs) or self.intervalIsEmpty(rhs):
+            return IntervalValue(0, 1)
+        modulus = self.equalityModulus(cmp, lhs, rhs)
+        if modulus is None:
+            return lhs.eq_interval(rhs) if equal else lhs.ne_interval(rhs)
+        left, right = self.integerResidueRanges(lhs, modulus), self.integerResidueRanges(rhs, modulus)
+        may_equal = any(max(lo0, lo1) <= min(hi0, hi1) for lo0, hi0 in left for lo1, hi1 in right)
+        must_equal = len(left) == 1 and left == right and left[0][0] == left[0][1]
+        if equal:
+            return IntervalValue(int(must_equal), int(may_equal))
+        return IntervalValue(int(not may_equal), int(not must_equal))
+
+    def refineIntegerEquality(self, cmp, predicate, lhs, rhs):
+        modulus = self.equalityModulus(cmp, lhs, rhs)
+        if modulus is None:
+            return self.refineIntervalPair(predicate, lhs, rhs)
+        left, right = self.integerResidueRanges(lhs, modulus), self.integerResidueRanges(rhs, modulus)
+        if predicate == Predicate.ICMP_NE:
+            return (self.excludeEqualResidue(lhs, right, modulus),
+                    self.excludeEqualResidue(rhs, left, modulus))
+        r0, r1 = IntervalValue.bottom(), IntervalValue.bottom()
+        for lo0, hi0 in left:
+            for lo1, hi1 in right:
+                lower, upper = max(lo0, lo1), min(hi0, hi1)
+                if lower <= upper:
+                    r0.join_with(self.restrictIntegerInterval(lhs, modulus, lower, upper))
+                    r1.join_with(self.restrictIntegerInterval(rhs, modulus, lower, upper))
+        return r0, r1
+
+    def excludeEqualResidue(self, interval, other_ranges, modulus):
+        if len(other_ranges) != 1 or other_ranges[0][0] != other_ranges[0][1]:
+            return interval
+        value = other_ranges[0][0]
+        narrowed = self.restrictIntegerInterval(interval, modulus, 0, value - 1)
+        narrowed.join_with(self.restrictIntegerInterval(interval, modulus, value + 1, modulus - 1))
+        return narrowed
 
     @staticmethod
     def valueKind(value) -> str:
@@ -2817,21 +2944,22 @@ class AbstractExecution:
             lhs = abstract_state[op0.getId()].getInterval()
             rhs = abstract_state[op1.getId()].getInterval()
             predicate = cmp.getPredicate()
-            if predicate == Predicate.ICMP_EQ or predicate == Predicate.FCMP_OEQ or predicate == Predicate.FCMP_UEQ:
+            if predicate in (Predicate.ICMP_EQ, Predicate.ICMP_NE):
+                res_val = self.integerEquality(cmp, predicate, lhs, rhs)
+            elif predicate in self.ORDERED_ICMP:
+                res_val = self.integerOrder(cmp, predicate, lhs, rhs)
+            elif predicate in (Predicate.FCMP_OEQ, Predicate.FCMP_UEQ):
                 res_val = lhs.eq_interval(rhs)
-            elif predicate == Predicate.ICMP_NE or predicate == Predicate.FCMP_ONE or predicate == Predicate.FCMP_UNE:
+            elif predicate in (Predicate.FCMP_ONE, Predicate.FCMP_UNE):
                 res_val = lhs.ne_interval(rhs)
-            elif predicate == Predicate.ICMP_SGT or predicate == Predicate.FCMP_OGT or predicate == Predicate.FCMP_UGT:
+            elif predicate in (Predicate.FCMP_OGT, Predicate.FCMP_UGT):
                 res_val = (lhs  > rhs)
-            elif predicate == Predicate.ICMP_SGE or predicate == Predicate.FCMP_OGE or predicate == Predicate.FCMP_UGE:
+            elif predicate in (Predicate.FCMP_OGE, Predicate.FCMP_UGE):
                 res_val = (lhs >= rhs)
-            elif predicate == Predicate.ICMP_SLT or predicate == Predicate.FCMP_OLT or predicate == Predicate.FCMP_ULT:
+            elif predicate in (Predicate.FCMP_OLT, Predicate.FCMP_ULT):
                 res_val = (lhs < rhs)
-            elif predicate == Predicate.ICMP_SLE or predicate == Predicate.FCMP_OLE or predicate == Predicate.FCMP_ULE:
+            elif predicate in (Predicate.FCMP_OLE, Predicate.FCMP_ULE):
                 res_val = (lhs <= rhs)
-            elif (predicate == Predicate.ICMP_UGT or predicate == Predicate.ICMP_UGE or
-                  predicate == Predicate.ICMP_ULT or predicate == Predicate.ICMP_ULE):
-                res_val = self.unsignedCompare(predicate, lhs, rhs)
             elif predicate == Predicate.FCMP_FALSE:
                 res_val = IntervalValue(0,0)
             elif predicate == Predicate.FCMP_TRUE:
@@ -3574,7 +3702,35 @@ class AbstractExecution:
         self.setPointerInitState(node, lhs, loaded_init)
         self.updatePointerOffsetOnLoad(load, loaded)
 
-    #TODO: your code starts from here
+    def integerCastInterval(self, copy, kind, interval):
+        if self.intervalIsEmpty(interval):
+            return IntervalValue.bottom()
+        if not interval.is_int():
+            return IntervalValue.top()
+
+        result_id = copy.getLHSVarID()
+        if result_id not in self.integer_cast_moduli:
+            # Use the LLVM width, including for non-byte-sized types such as i7.
+            match = re.search(
+                r"= (?:trunc|zext|sext)(?: (?:nuw|nsw|nneg))* i([1-9][0-9]*)\b"
+                r"[^\n]*? to i([1-9][0-9]*)\b(?=,|\s*\{|\s*$)",
+                copy.getLHSVar().toString(),
+            )
+            width = int(match[2 if kind == CopyKind.TRUNC else 1]) if match else 0
+            self.integer_cast_moduli[result_id] = 1 << width if 0 < width <= 64 else None
+        modulus = self.integer_cast_moduli[result_id]
+        if modulus is None:
+            return IntervalValue.top()
+
+        # i1 values used directly in branches use the numeric encoding 0/1.
+        signed = kind == CopyKind.SEXT or (kind == CopyKind.TRUNC and modulus > 2)
+        bias = modulus // 2 if signed else 0
+        ranges = self.integerResidueRanges(interval, modulus, bias)
+        lower, upper = ranges[0][0] - bias, ranges[-1][1] - bias
+        if upper >= 1 << 63:
+            return IntervalValue.top()
+        return IntervalValue(lower, upper)
+
     def updateStateOnCopy(self, copy: pysvf.CopyStmt):
         node = copy.getICFGNode()
         abstract_state = self.post_abs_trace[node]
@@ -3584,12 +3740,9 @@ class AbstractExecution:
         rhs = copy.getRHSVarID()
 
         rhs_val = abstract_state.getVar(rhs)
-        if copy.isZext() and rhs_val.isInterval():
-            iv = rhs_val.getInterval()
-            if not iv.isBottom() and iv.lb() < pysvf.BoundedInt(0):
-                abstract_state[lhs] = AbstractValue(IntervalValue.top())
-            else:
-                abstract_state[lhs] = rhs_val.clone()
+        kind = copy.getCopyKind()
+        if kind in (CopyKind.ZEXT, CopyKind.SEXT, CopyKind.TRUNC) and rhs_val.isInterval():
+            abstract_state[lhs] = AbstractValue(self.integerCastInterval(copy, kind, rhs_val.getInterval()))
         elif not (copy.isZext() or copy.isSext() or copy.isValueCopy()) and rhs_val.isInterval():
             iv = rhs_val.getInterval()
             lhs_type = copy.getLHSVar().getType()
