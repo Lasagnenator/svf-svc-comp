@@ -30,6 +30,7 @@ class PropertyDecision:
     finding_kind: str | None = None
     subproperty: str | None = None
     cfl_reachable_ids: frozenset[int] = frozenset()
+    loop_invariants: list[dict] | None = None
 
 
 _UNKNOWN = PropertyDecision(DecisionStatus.UNKNOWN, "Unknown")

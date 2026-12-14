@@ -42,7 +42,7 @@ jobs:
           clang-21 --version
 
       - name: Run tester unit tests
-        run: python -m unittest tests.test_tester -v
+        run: python -m unittest tests.test_tester tests.test_array_precision -v
 
   benchmark-sample:
     runs-on: ubuntu-26.04

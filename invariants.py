@@ -150,17 +150,21 @@ def invariant_at(node, state, pag, max_line=None, allowed_names=None, loop_line=
     return " && ".join(clauses) if clauses else None
 
 
+def read_clang_ast(source, flags=()):
+    source = Path(source).resolve()
+    process = subprocess.run(
+        ["clang-21", "-x", "c", "-fsyntax-only", "-Xclang", "-ast-dump=json", *flags, str(source)],
+        capture_output=True,
+    )
+    if process.returncode != 0:
+        raise ValueError("clang could not parse the input")
+    return json.loads(process.stdout), source.read_bytes()
+
+
 def _source_loops(file_name):
     source = Path(file_name).resolve()
     try:
-        process = subprocess.run(
-            ["clang-21", "-x", "c", "-fsyntax-only", "-Xclang", "-ast-dump=json", str(source)],
-            capture_output=True, text=True,
-        )
-        if process.returncode != 0:
-            return []
-        tree = json.loads(process.stdout)
-        code = source.read_bytes()
+        tree, code = read_clang_ast(source)
     except (OSError, ValueError):
         return []
     line_starts = [0] + [index + 1 for index, byte in enumerate(code) if byte == 10]

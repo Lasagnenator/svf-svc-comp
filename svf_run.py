@@ -7,7 +7,7 @@ from util import *
 from AbstractInterpretation import AnalysisIncomplete, UnknownException
 
 from analysis_session import get_configuration, analysis_session, Configuration, ClangError, SVFSetupError, AESetupError
-from property_evaluation import evaluate_property
+from property_evaluation import DecisionStatus, PropertyDecision, evaluate_property
 from witness_export import export_witness
 
 def main():
@@ -52,7 +52,6 @@ def main():
 
 
 def run_svf(config: Configuration):
-
     threshold_widening = config.prop == Property.REACH_SAFETY
     stop_on_gap = config.prop in (Property.MEM_SAFETY, Property.MEM_CLEANUP)
 
@@ -60,13 +59,25 @@ def run_svf(config: Configuration):
         try:
             session.ae.analyse()
         except (AnalysisIncomplete, UnknownException) as exc:
-            report_unknown(exc)
-            return
+            if config.prop is not Property.REACH_SAFETY:
+                report_unknown(exc)
+                return
+            log_exception(exc)
+            decision = PropertyDecision(DecisionStatus.UNKNOWN, "Unknown")
         except Exception as exc:
             log_exception(exc)
             fail("ERROR(AE)")
+        else:
+            decision = evaluate_property(config, session)
 
-        decision = evaluate_property(config, session)
+        if config.prop is Property.REACH_SAFETY and decision.status is DecisionStatus.UNKNOWN:
+            from array_precision import refine_arrays
+
+            facts = refine_arrays(session.pag, config.input_file_path, session.source_path,
+                                  session.input_size, config.bits)
+            if facts is not None:
+                log("Proved reachability safety using affine array-loop summaries.", category=Log.REACH)
+                decision = PropertyDecision(DecisionStatus.CORRECT, "REACH Correct", loop_invariants=facts)
         print(decision.verdict)
         export_witness(config, session, decision)
     # Do NOT access session objects outside the `with` block.

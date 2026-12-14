@@ -2,6 +2,7 @@ __pycache__
 tests/*
 !tests/tester.py
 !tests/test_tester.py
+!tests/test_array_precision.py
 !tests/fetch_benchmarks.py
 !tests/validate_witness.sh
 venv

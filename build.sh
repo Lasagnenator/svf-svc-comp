@@ -9,6 +9,7 @@ archive="$dist/svf-svc.zip"
 runtime_files=(
     AbstractInterpretation.py
     analysis_session.py
+    array_precision.py
     cfl_reachability.py
     generate_witness.py
     invariants.py

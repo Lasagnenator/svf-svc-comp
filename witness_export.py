@@ -29,8 +29,10 @@ def export_witness(
     data_model = "ILP32" if config.bits == "32" else "LP64"
 
     if decision.status is DecisionStatus.CORRECT:
-        loop_invariants = invariants.extract_loop_invariants(
-            session.ae, session.pag, config.input_file_path, session.input_line_count)
+        loop_invariants = decision.loop_invariants
+        if loop_invariants is None:
+            loop_invariants = invariants.extract_loop_invariants(
+                session.ae, session.pag, config.input_file_path, session.input_line_count)
         log(f"Exported {len(loop_invariants)} loop invariant(s).", category=Log.SETUP)
         generate_witness.write_witness(
             loop_invariants, [config.input_file_path], spec, config.witness_file_path, config.witness_format, data_model)
