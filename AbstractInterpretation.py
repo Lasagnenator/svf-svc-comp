@@ -553,6 +553,14 @@ class AbstractExecution:
         self.pre_ptr_offset_trace = {}   # node -> SharedAuxMap of AbstractValue offsets
         self.post_ptr_offset_trace = {}  # node -> {var_id: IntervalValue}
 
+        # Track the byte extent of stores only for programs that can havoc memory.
+        try:
+            self.svfir.getFunObjVar("__VERIFIER_nondet_memory")
+        except RuntimeError:
+            self.nondet_cell_ranges = None
+        else:
+            self.nondet_cell_ranges = {}
+
         # Pointer initialization is deliberately separate from AbstractValue.
         # A top interval can mean analysis imprecision; it must not be confused
         # with a load from a pointer slot that has no reaching store.
@@ -1189,6 +1197,92 @@ class AbstractExecution:
             width = pysvf.IntervalValue(max(1, int(access_len_iv.lb())), int(access_len_iv.ub()))
         self.checkBufferOverflow(node, ptr_id, width)
 
+    def handleNondetMemory(self, node: pysvf.CallICFGNode):
+        """Havoc tracked cells overlapping the possible destination byte range."""
+        state = self.post_abs_trace[node]
+        pointer, size = node.getActualParms()
+        length = state.getVar(size.getId())
+        length = length.getInterval() if length.isInterval() else IntervalValue.top()
+        if length.is_zero():
+            self.resumeAfterUnanalysedCall(node)
+            return
+
+        dst = state.getVar(pointer.getId())
+        offsets = self.post_ptr_offset_trace[node]
+        offset = offsets.get(pointer.getId())
+        displacement = offset.getInterval() if offset is not None and offset.isInterval() else None
+        bases = {}
+        unknown_destination = not dst.isAddr() or dst.isInterval() or dst.getAddrs().empty()
+        if not unknown_destination:
+            for address in dst.getAddrs():
+                if address == 0 or state.isNullMem(address):
+                    continue
+                if state.isBlackHoleObjAddr(address):
+                    unknown_destination = True
+                    break
+                base = self.getBaseObjectFromAddress(state, address)
+                if base is None:
+                    unknown_destination = True
+                    break
+                base_id = base.getId()
+                if displacement is None and state.getIDFromAddr(address) == base_id:
+                    bases.setdefault(base_id, IntervalValue(0, 0))
+                else:
+                    bases[base_id] = displacement
+
+        self._checkExternalBufferAccess(node, pointer.getId(), length)
+        for obj_id, value in state.getLocToVal().items():
+            obj = self.svfir.getGNode(obj_id)
+            if not isinstance(obj, (pysvf.BaseObjVar, pysvf.GepObjVar)):
+                continue
+            base = self.svfir.getBaseObject(obj_id)
+            if base is None or base.isConstDataOrConstGlobal():
+                continue
+            if not unknown_destination and (base.getId() not in bases or not self.nondetWriteOverlaps(
+                    obj, base, bases[base.getId()], length)):
+                continue
+
+            if value.isAddr() or obj.getType().isPointerTy():
+                # A partial or conditional write may preserve an old target.
+                addresses = {pysvf.NullMemAddr, pysvf.BlackHoleObjAddr}
+                if value.isAddr():
+                    addresses.update(value.getAddrs())
+                reset = AbstractValue(AddressValue(addresses))
+                if value.isInterval():
+                    reset.join_with(AbstractValue(IntervalValue.top()))
+            else:
+                reset = AbstractValue(IntervalValue.top())
+            address = self.getVirtualMemAddress(obj_id)
+            state.store(address, reset)
+            canonical_key = -self._getCanonicalMemObjId(state, address)
+            if reset.isAddr():
+                self.setPointerInitState(node, canonical_key, PointerInit.MAYBE_INITIALIZED)
+            for key in {-address, canonical_key}:
+                if reset.isAddr() or key in offsets:
+                    offsets[key] = AbstractValue(IntervalValue.top())
+        self.resumeAfterUnanalysedCall(node)
+
+    def nondetWriteOverlaps(self, obj, base, displacement, length):
+        if displacement is None or self.intervalIsEmpty(displacement) or self.intervalIsEmpty(length):
+            return True
+        if (displacement.lb().is_infinity or displacement.ub().is_infinity
+                or length.lb().is_infinity or length.ub().is_infinity or int(length.lb()) < 0):
+            return True
+        if obj == base:
+            # A base cell can summarize the entire object, including its fields.
+            extent = self._getObjByteSizeInterval(base)
+            if extent is None or extent.ub().is_infinity:
+                return True
+            lower, end = 0, int(extent.ub())
+        else:
+            # Use offsets of actual stores. Merely forming a byte pointer can
+            # produce an SVF field ID that does not match that byte position.
+            stored_bytes = self.nondet_cell_ranges.get(obj.getId())
+            if stored_bytes is None or stored_bytes.lb().is_infinity or stored_bytes.ub().is_infinity:
+                return True
+            lower, end = int(stored_bytes.lb()), int(stored_bytes.ub()) + 1
+        return int(displacement.lb()) < end and lower < int(displacement.ub()) + int(length.ub())
+
     def handleMemoryCall(self, node: pysvf.CallICFGNode, fun_name: str):
         abstract_state = self.post_abs_trace.get(node)
         ptr_offsets = self.post_ptr_offset_trace[node]
@@ -1635,6 +1729,8 @@ class AbstractExecution:
 
         if fun_name in ["OVERFLOW", "svf_assert", "svf_assert_eq"]:
             self.handleStubFunction(node)
+        elif fun_name == "__VERIFIER_nondet_memory" and len(node.getActualParms()) == 2:
+            self.handleNondetMemory(node)
         elif fun_name in ["nd", "rand"] or fun_name.startswith("__VERIFIER_nondet_"):
             if node.getRetICFGNode() and node.getRetICFGNode().getActualRet():
                 lhs_id = node.getRetICFGNode().getActualRet().getId()
@@ -2181,6 +2277,8 @@ class AbstractExecution:
             elif v0.isAddr() and v1.isAddr():
                 addrs0 = set(v0.getAddrs())
                 addrs1 = set(v1.getAddrs())
+                if pysvf.BlackHoleObjAddr in addrs0 or pysvf.BlackHoleObjAddr in addrs1:
+                    return True
                 common_bases = addrs0.intersection(addrs1)
 
                 # Different objects cannot be equal.
@@ -2744,7 +2842,10 @@ class AbstractExecution:
             rhs = abstract_state[op1.getId()]
             predicate = cmp.getPredicate()
 
-            if predicate in [Predicate.ICMP_EQ, Predicate.FCMP_OEQ, Predicate.FCMP_UEQ]:
+            if pysvf.BlackHoleObjAddr in lhs.getAddrs() or pysvf.BlackHoleObjAddr in rhs.getAddrs():
+                res_val = IntervalValue(0, 1)
+
+            elif predicate in [Predicate.ICMP_EQ, Predicate.FCMP_OEQ, Predicate.FCMP_UEQ]:
                 if len(lhs.getAddrs()) == 1 and len(rhs.getAddrs()) == 1:
                     res_val = IntervalValue(lhs.equals(rhs))
                 else:
@@ -3135,7 +3236,16 @@ class AbstractExecution:
 
         if len(gep_addresses) == 0:
             # Fallback to the RHS base addresses when C++ getGepObjAddrs returns empty
-            abstract_state[lhs] = abstract_state.getVar(rhs).clone()
+            base = abstract_state.getVar(rhs)
+            if not offset.is_zero() and any(addr == 0 or abstract_state.isNullMem(addr)
+                                            for addr in base.getAddrs()):
+                # With no symbolic target, a nonzero offset from null is not
+                # known to be null. Keep both null and unknown address outcomes.
+                gep_addresses = base.getAddrs().clone()
+                gep_addresses.join_with(AddressValue({pysvf.NullMemAddr, pysvf.BlackHoleObjAddr}))
+                abstract_state[lhs] = AbstractValue(gep_addresses)
+            else:
+                abstract_state[lhs] = base.clone()
         else:
             abstract_state[lhs] = pysvf.AbstractValue(gep_addresses)
             try:
@@ -3163,12 +3273,24 @@ class AbstractExecution:
         rhs_init = self.pointerInitState(node, rhs)
 
         self.checkMemorySafety(node, lhs)
-        self.checkBufferOverflow(node, lhs, self.accessWidth(store.getRHSVar()))
+        width = self.accessWidth(store.getRHSVar())
+        self.checkBufferOverflow(node, lhs, width)
 
         if abstract_state.getVar(lhs).isAddr():
             value = abstract_state[rhs]
             needs_weak = self.needsWeakUpdate(abstract_state, abstract_state[lhs].getAddrs())
             target_addrs = list(abstract_state[lhs].getAddrs())
+
+            if self.nondet_cell_ranges is not None:
+                offset = ptr_offsets.get(lhs)
+                stored_bytes = (offset.getInterval() + IntervalValue(0, width - 1)
+                                if offset is not None and offset.isInterval() else IntervalValue.top())
+                for address in target_addrs:
+                    obj_id = abstract_state.getIDFromAddr(address)
+                    if obj_id in self.nondet_cell_ranges:
+                        self.nondet_cell_ranges[obj_id].join_with(stored_bytes)
+                    else:
+                        self.nondet_cell_ranges[obj_id] = stored_bytes.clone()
 
             if needs_weak:
                 value = value.clone()
@@ -3802,8 +3924,11 @@ class AbstractExecution:
                             old_obj_id = abstract_state.getIDFromAddr(old_addr)
                             old_base = self.svfir.getBaseObject(old_obj_id)
                             if old_base is not None and old_base.isHeap():
-                                self.post_lifetime_trace[extCallNode][old_base.getId()] = Lifetime.FREED
-                                self.addNativeFreedObject(abstract_state, old_base)
+                                lifetime = self.post_lifetime_trace[extCallNode]
+                                # Failure leaves the original allocation live.
+                                # Keep its contents and do not mark it natively freed.
+                                if lifetime.get(old_base.getId()) != Lifetime.FREED:
+                                    lifetime[old_base.getId()] = Lifetime.MAY_FREED
 
             if extCallNode.getRetICFGNode() is None or extCallNode.getRetICFGNode().getActualRet() is None:
                 self.resumeAfterUnanalysedCall(extCallNode)
@@ -3850,7 +3975,10 @@ class AbstractExecution:
             if heap_obj_id is not None:
                 # 3. Mint the address and assign it to the return variable
                 alloc_addr = self.getVirtualMemAddress(heap_obj_id)
-                abstract_state[lhs_id] = pysvf.AbstractValue(pysvf.AddressValue(alloc_addr))
+                addresses = {alloc_addr}
+                if func_name in ("malloc", "calloc", "realloc"):
+                    addresses.add(pysvf.NullMemAddr)
+                abstract_state[lhs_id] = pysvf.AbstractValue(pysvf.AddressValue(addresses))
 
                 # Compute dynamic allocation byte size interval
                 alloc_size_iv = pysvf.IntervalValue.top()
@@ -4279,10 +4407,9 @@ class AbstractExecution:
             self.results["nulldereference"].append(node)
             return
 
-        # 2. Null Pointer Dereference Check (Interval representation)
-        if ptr_val.isInterval():
-            interval = ptr_val.getInterval()
-            if interval.is_zero():
+        # 2. An interval or unknown target cannot establish pointer validity.
+        if ptr_val.isInterval() or (ptr_val.isAddr() and pysvf.BlackHoleObjAddr in ptr_val.getAddrs()):
+            if ptr_val.isInterval() and not ptr_val.isAddr() and ptr_val.getInterval().is_zero():
                 msg = "Null pointer dereference detected (Interval 0)."
                 self.buf_overflow_helper.reportNullDereference(node, msg)
                 self.results["nulldereference"].append(node)
