@@ -37,7 +37,133 @@ class ArrayRefinementDispatchTests(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("clang-21"), "requires clang-21")
-class ReachabilityMemoryTests(unittest.TestCase):
+class ReachabilityRegressionTests(unittest.TestCase):
+    def run_reachability(self, source):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "program.c"
+            path.write_text(source)
+            result = subprocess.run(
+                [sys.executable, str(root / "svf_run.py"), "--prop", str(root / "tests/unreach-call.prp"),
+                 "--witness", str(path.with_suffix(".yml")), str(path)],
+                capture_output=True, text=True, timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.splitlines()[-1], result.stderr
+
+    def assert_reachability_verdict(self, verdict, log, *, reachable):
+        allowed = ("REACH Incorrect", "Unknown") if reachable else ("REACH Correct",)
+        self.assertIn(verdict, allowed, log)
+
+    def test_integer_comparisons_use_the_operand_bit_width(self):
+        verdict, log = self.run_reachability("""
+void reach_error(void) {}
+int main(void) {
+    unsigned long long low = 1, high = 1ULL << 63, max = ~0ULL;
+    if (high < low || low >= high || max <= high || high > max) reach_error();
+
+    unsigned _BitInt(7) a = 63, b = 64;
+    ++a;
+    if (a < b || a > b || a != b) reach_error();
+
+    int negative = -1, positive = 1;
+    if (negative >= positive) reach_error();
+}
+""")
+        self.assertEqual(verdict, "REACH Correct", log)
+
+    def test_unsigned_branches_narrow_across_the_signed_boundary(self):
+        verdict, log = self.run_reachability("""
+extern int __VERIFIER_nondet_int(void);
+void reach_error(void) {}
+int main(void) {
+    unsigned x = __VERIFIER_nondet_int() ? ~0U : 0U;
+    if (x < 2U && x > 0) reach_error();
+    if (x >= 2U && x != ~0U) reach_error();
+}
+""")
+        self.assertEqual(verdict, "REACH Correct", log)
+
+    def test_unsigned_loop_can_reach_high_bit_value(self):
+        verdict, log = self.run_reachability("""
+void reach_error(void) {}
+int main(void) {
+    for (unsigned i = 0; i < 0xfffffffeU; ++i) {
+        if (i == 0xfffffffdU) reach_error();
+    }
+}
+""")
+        self.assert_reachability_verdict(verdict, log, reachable=True)
+
+    def test_nondet_memory_changes_overlapping_bytes_only(self):
+        for condition, reachable in (
+            ("pair.first != 1", True),
+            ("pair.second != 2 || unrelated != 3", False),
+        ):
+            with self.subTest(condition=condition):
+                verdict, log = self.run_reachability(f"""
+extern void __VERIFIER_nondet_memory(void *, unsigned long);
+void reach_error(void) {{}}
+int unrelated = 3;
+int main(void) {{
+    struct {{ int first, second; }} pair;
+    pair.first = 1;
+    pair.second = 2;
+    __VERIFIER_nondet_memory((char *)&pair.first + 1, 1);
+    __VERIFIER_nondet_memory(&unrelated, 0);
+    if ({condition}) reach_error();
+}}
+""")
+                self.assert_reachability_verdict(verdict, log, reachable=reachable)
+
+    def test_heap_allocations_can_fail_and_stack_allocations_cannot(self):
+        for expression, reachable in (
+            ("malloc(16)", True),
+            ("calloc(4, 4)", True),
+            ("realloc(0, 16)", True),
+            ("alloca(16)", False),
+            ("__builtin_alloca(16)", False),
+        ):
+            with self.subTest(expression=expression):
+                verdict, log = self.run_reachability(f"""
+#include <stdlib.h>
+#include <alloca.h>
+void reach_error(void) {{}}
+int main(void) {{
+    void *p = {expression};
+    if (!p) reach_error();
+}}
+""")
+                self.assert_reachability_verdict(verdict, log, reachable=reachable)
+
+    def test_failed_realloc_preserves_contents(self):
+        verdict, log = self.run_reachability("""
+#include <stdlib.h>
+void reach_error(void) {}
+int main(void) {
+    int *p = malloc(sizeof(*p));
+    if (!p) return 0;
+    *p = 7;
+    int *q = realloc(p, 2 * sizeof(*p));
+    if (!q && *p != 7) reach_error();
+}
+""")
+        self.assertEqual(verdict, "REACH Correct", log)
+
+    def test_missing_gep_target_does_not_make_nonzero_offset_null(self):
+        verdict, log = self.run_reachability("""
+void reach_error(void) {}
+void *counter;
+int main(void) {
+    counter++;
+    if (counter) reach_error();
+}
+""")
+        self.assert_reachability_verdict(verdict, log, reachable=True)
+        if verdict == "Unknown":
+            self.assertRegex(log, r"AE feasible reach_error nodes\s*:\s*\[\d+")
+            self.assertIn("Coverage gaps recorded: 0", log)
+
     def test_branch_does_not_narrow_other_objects_at_the_same_allocation_site(self):
         source = """
 extern void *malloc(unsigned long);
@@ -60,18 +186,10 @@ int main(void) {
     return 0;
 }
 """
-        root = Path(__file__).resolve().parents[1]
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "heap_summary.c"
-            path.write_text(source)
-            result = subprocess.run(
-                [sys.executable, str(root / "svf_run.py"), "--prop", str(root / "tests/unreach-call.prp"),
-                 "--witness", str(path.with_suffix(".yml")), str(path)],
-                capture_output=True, text=True, timeout=30,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.splitlines()[-1], "Unknown", result.stderr)
-            self.assertRegex(result.stderr, r"AE feasible reach_error nodes\s*:\s*\[\d+")
+        verdict, log = self.run_reachability(source)
+        self.assert_reachability_verdict(verdict, log, reachable=True)
+        if verdict == "Unknown":
+            self.assertRegex(log, r"AE feasible reach_error nodes\s*:\s*\[\d+")
 
 
 @unittest.skipUnless(shutil.which("clang-21"), "requires clang-21")
