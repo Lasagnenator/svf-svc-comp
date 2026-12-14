@@ -1,4 +1,6 @@
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import nullcontext, redirect_stdout
@@ -32,6 +34,44 @@ class ArrayRefinementDispatchTests(unittest.TestCase):
                     run_svf(config)
                 refine.assert_called_once_with(session.pag, "input.c", "compiled.c", 12, "32")
                 self.assertEqual(output.getvalue(), "Unknown\n")
+
+
+@unittest.skipUnless(shutil.which("clang-21"), "requires clang-21")
+class ReachabilityMemoryTests(unittest.TestCase):
+    def test_branch_does_not_narrow_other_objects_at_the_same_allocation_site(self):
+        source = """
+extern void *malloc(unsigned long);
+extern int __VERIFIER_nondet_int(void);
+extern void abort(void);
+struct node { int data; struct node *next; };
+void reach_error(void) { abort(); }
+struct node *allocate(void) {
+    struct node *p = malloc(sizeof(*p));
+    if (!p) abort();
+    return p;
+}
+int main(void) {
+    struct node *tail = allocate();
+    tail->data = 0;
+    struct node *head = allocate();
+    head->data = __VERIFIER_nondet_int();
+    head->next = tail;
+    if (head->data == 1 && head->next->data != 1) reach_error();
+    return 0;
+}
+"""
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "heap_summary.c"
+            path.write_text(source)
+            result = subprocess.run(
+                [sys.executable, str(root / "svf_run.py"), "--prop", str(root / "tests/unreach-call.prp"),
+                 "--witness", str(path.with_suffix(".yml")), str(path)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines()[-1], "Unknown", result.stderr)
+            self.assertRegex(result.stderr, r"AE feasible reach_error nodes\s*:\s*\[\d+")
 
 
 @unittest.skipUnless(shutil.which("clang-21"), "requires clang-21")

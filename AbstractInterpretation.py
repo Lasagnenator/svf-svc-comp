@@ -2275,7 +2275,7 @@ class AbstractExecution:
             return
 
         addrs = list(pointer.getAddrs())
-        if len(addrs) != 1:
+        if len(addrs) != 1 or self.needsWeakUpdate(abstract_state, addrs):
             return
 
         # Write the narrowed offset back to both raw and canonical memory key trackers
@@ -2368,8 +2368,9 @@ class AbstractExecution:
         if not pointer.isAddr():
             return
         addrs = list(pointer.getAddrs())
-        if len(addrs) != 1:
-            # may-alias: we do not know which cell was read, so narrow nothing
+        # A single SVF address can represent multiple concrete cells. The
+        # comparison constrains the one loaded value, not the whole summary.
+        if len(addrs) != 1 or self.needsWeakUpdate(abstract_state, addrs):
             return
         abstract_state.store(addrs[0], AbstractValue(refined))
 
