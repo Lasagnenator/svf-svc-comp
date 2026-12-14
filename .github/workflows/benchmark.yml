@@ -138,7 +138,7 @@ jobs:
           else
             validation_args=(--no-validate)
           fi
-          python tests/tester.py "$BENCH_DIR" "$PWD" \
+          python -u tests/tester.py "$BENCH_DIR" "$PWD" \
             --category reachsafety \
             --category memsafety \
             --sample-count "$SAMPLE_COUNT" \
