@@ -60,9 +60,6 @@ def run_svf(config: Configuration):
         try:
             session.ae.analyse()
         except (AnalysisIncomplete, UnknownException) as exc:
-            if config.prop is not Property.REACH_SAFETY:
-                report_unknown(exc)
-                return
             log_exception(exc)
             decision = PropertyDecision(DecisionStatus.UNKNOWN, "Unknown")
         except Exception as exc:
