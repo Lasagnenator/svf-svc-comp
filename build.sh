@@ -15,6 +15,7 @@ runtime_files=(
     invariants.py
     nondet.py
     property_evaluation.py
+    post_analysis.py
     shared_aux_maps.py
     shared_post_states.py
     svf_run.py

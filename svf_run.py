@@ -7,6 +7,7 @@ from util import *
 from AbstractInterpretation import AnalysisIncomplete, UnknownException
 
 from analysis_session import get_configuration, analysis_session, Configuration, ClangError, SVFSetupError, AESetupError
+from post_analysis import refine_decision
 from property_evaluation import DecisionStatus, PropertyDecision, evaluate_property
 from witness_export import export_witness
 
@@ -70,14 +71,7 @@ def run_svf(config: Configuration):
         else:
             decision = evaluate_property(config, session)
 
-        if config.prop is Property.REACH_SAFETY and decision.status is DecisionStatus.UNKNOWN:
-            from array_precision import refine_arrays
-
-            facts = refine_arrays(session.pag, config.input_file_path, session.source_path,
-                                  session.input_size, config.bits)
-            if facts is not None:
-                log("Proved reachability safety using affine array-loop summaries.", category=Log.REACH)
-                decision = PropertyDecision(DecisionStatus.CORRECT, "REACH Correct", loop_invariants=facts)
+        decision = refine_decision(config, session, decision)
         print(decision.verdict)
         export_witness(config, session, decision)
     # Do NOT access session objects outside the `with` block.

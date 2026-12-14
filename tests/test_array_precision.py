@@ -18,7 +18,8 @@ class ArrayRefinementDispatchTests(unittest.TestCase):
         from svf_run import run_svf
         from util import Property
 
-        config = SimpleNamespace(prop=Property.REACH_SAFETY, input_file_path="input.c", bits="32")
+        config = SimpleNamespace(prop=Property.REACH_SAFETY, prop_file_path="tests/unreach-call.prp",
+                                 input_file_path="input.c", bits="32")
         for error in (None, UnknownException("unsupported operation")):
             with self.subTest(error=error):
                 session = SimpleNamespace(pag=object(), ae=Mock(results={}), source_path="compiled.c", input_size=12)
