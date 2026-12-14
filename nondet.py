@@ -27,9 +27,9 @@ nondet_types = {
     "ushort": "unsigned short",
 }
 
-nondet_memory = """void __VERIFIER_nondet_memory(void *mem, size_t size) {
+nondet_memory = """void __VERIFIER_nondet_memory(void *mem, __SIZE_TYPE__ size) {
     unsigned char *p = mem;
-    for (size_t i = 0; i < size; i++) {
+    for (__SIZE_TYPE__ i = 0; i < size; i++) {
         p[i] = __VERIFIER_nondet_uchar();
     }
 }"""
