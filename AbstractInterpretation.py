@@ -766,6 +766,8 @@ class AbstractExecution:
         fun = funEntry.getFun()
         if fun is not None:
             self.visited.add(fun.getName())
+        else:
+            return
 
         wto = self.func_to_wto.get(fun)
         if not wto:
@@ -838,7 +840,7 @@ class AbstractExecution:
             ):
                 self.results["reach"].append((True, callNode))
 
-        if not is_feasible:
+        if not is_feasible or pre_state is None:
             self.infeasible_nodes.add(node)
             self.post_abs_trace.pop(node, None)
             if node in self.ae_manager:
@@ -1067,6 +1069,8 @@ class AbstractExecution:
                 return True
             lower, end = 0, int(extent.ub())
         else:
+            if self.nondet_cell_ranges is None:
+                return True
             # Use offsets of actual stores. Merely forming a byte pointer can
             # produce an SVF field ID that does not match that byte position.
             stored_bytes = self.nondet_cell_ranges.get(obj.getId())
