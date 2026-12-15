@@ -1,16 +1,14 @@
-from abc import abstractmethod
-
-from pysvf import ICFG, ICFGNode
-from typing import List, Dict, Set, Optional
+from pysvf import ICFGNode
+from typing import List, Dict, Optional
 import pysvf
 import re
 import faulthandler
 faulthandler.enable()
-from util import *
-import pysvf
+from util import Log, log, log_exception
 from pysvf import IntervalValue, AddressValue, AbstractValue, AbstractState
-import sys
-from pysvf.enums import OpCode, Predicate
+from pysvf.enums import CopyKind, OpCode, Predicate
+from shared_aux_maps import SharedAuxMap
+from shared_post_states import SharedPostTrace
 
 from enum import Enum
 
@@ -41,71 +39,13 @@ class UnknownException(Exception):
 class AnalysisIncomplete(Exception):
     """The verdict can only be Unknown, so the analysis stops early."""
 
-class WTOCycleDepth:
-    def __init__(self):
-        self._heads: List[ICFGNode] = []
-
-    def add(self, head: ICFGNode):
-        self._heads.append(head)
-
-    def __iter__(self):
-        return iter(self._heads)
-
-    def __str__(self):
-        return f"{self._heads}"
-
-    def __repr__(self):
-        return f"{self._heads}"
-
-    def compare(self, other: 'WTOCycleDepth') -> int:
-        # A depth is ordered before its descendants, but sibling depths are incomparable.
-        for this_head, other_head in zip(self._heads, other._heads):
-            if this_head != other_head:
-                return 2
-        if len(self._heads) < len(other._heads):
-            return -1
-        if len(self._heads) > len(other._heads):
-            return 1
-        return 0
-
-    def __lt__(self, other):
-        return self.compare(other) == -1
-
-    def __le__(self, other):
-        return self.compare(other) <= 0
-
-    def __eq__(self, other):
-        if not isinstance(other, WTOCycleDepth):
-            return NotImplemented
-        return self.compare(other) == 0
-
-    def __ge__(self, other):
-        return self.compare(other) in (0, 1)
-
-    def __gt__(self, other):
-        return self.compare(other) == 1
-
-
-
 class ICFGWTOComp:
-    def __init__(self, node: ICFGNode):
-        self.node = node
-
-
-    def getICFGNode(self) -> ICFGNode:
-        return self.node
-
-    @abstractmethod
-    def accept(self, visitor):
-        pass
+    """A node or cycle in a weak topological ordering."""
 
 
 class ICFGWTONode(ICFGWTOComp):
     def __init__(self, node: ICFGNode):
         self.node = node
-
-    def accept(self, visitor):
-        visitor.visitNode(self)
 
 
 class ICFGWTOCycle(ICFGWTOComp):
@@ -113,38 +53,11 @@ class ICFGWTOCycle(ICFGWTOComp):
         self.head = head
         self.components = components
 
-    def accept(self, visitor):
-        visitor.visit(self)
-
 
 class ICFGWTO:
-
-    class WTOCycleDepthBuilder:
-        def __init__(self, node_to_wto_cycle_depth):
-            self.wto_cycle_depth = WTOCycleDepth()
-            self.node_to_wto_cycle_depth = node_to_wto_cycle_depth
-
-        def visit(self, cycle: ICFGWTOCycle):
-            head = cycle.head.getICFGNode()
-            previous_cycle_depth = self.wto_cycle_depth
-            self.node_to_wto_cycle_depth[head] = self.wto_cycle_depth
-            self.wto_cycle_depth = WTOCycleDepth()
-            self.wto_cycle_depth.add(head)
-            for component in cycle.components:
-                component.accept(self)
-            self.wto_cycle_depth = previous_cycle_depth
-
-        def visitNode(self, node: ICFGWTONode):
-            self.node_to_wto_cycle_depth[node.getICFGNode()] = self.wto_cycle_depth
-
-
-    def __init__(self, graph: ICFG, entry: ICFGNode):
-        self.graph = graph
+    def __init__(self, entry: ICFGNode):
         self.entry = entry
         self.components: List[ICFGWTOComp] = []
-        self.all_components : Set[ICFGWTOComp] = set()
-        self.head_ref_to_cycle: Dict[ICFGNode, ICFGWTOCycle] = {}
-        self.node_to_depth: Dict[ICFGNode, int] = {}
 
         self._num = 0
         self._CDN: Dict[ICFGNode, int] = {}
@@ -154,19 +67,6 @@ class ICFGWTO:
         self.visit(self.entry, self.components)
         self._CDN.clear()
         self._stack.clear()
-        self.build_node_to_depth()
-
-
-    def component(self, node: ICFGNode) -> ICFGWTOCycle:
-        partition = []
-        for succ in self.get_successors(node):
-            if self._CDN.get(succ, 0) == 0:
-                self.visit(succ, partition)
-        head = ICFGWTONode(node)
-        ptr = ICFGWTOCycle(head, partition)
-        self.head_ref_to_cycle[node] = ptr
-        return ptr
-
 
     def visit(self, node: ICFGNode, components: List[ICFGWTOComp]):
         frames = []
@@ -239,7 +139,6 @@ class ICFGWTO:
                     frame["partition"]
                 )
 
-                self.head_ref_to_cycle[current] = cycle
                 frame["components"].insert(0, cycle)
             completed = frames.pop()
 
@@ -262,12 +161,6 @@ class ICFGWTO:
                 else:
                     successors.append(e.getDstNode())
         return successors
-
-
-    def build_node_to_depth(self):
-        builder = self.WTOCycleDepthBuilder(self.node_to_depth)
-        for component in self.components:
-            component.accept(builder)
 
 
     def __str__(self):
@@ -517,10 +410,13 @@ class AbstractExecution:
         self.func_to_wto = {}
         self.recursive_funs = set()
         self.pre_abs_trace = {}
-        self.post_abs_trace = {}
+        self.post_abs_trace = SharedPostTrace(self._can_pack_post_state)
+        self.retired_post_nodes = set()
         self.ae_manager = pysvf.AbstractInterpretation.getAEInstance()
         self.buf_overflow_helper = AbstractExecutionHelper(self.svfir, self.ae_manager)
         self.assert_points = set()
+        self.integer_cmp_moduli = {}
+        self.integer_cast_moduli = {}
         self.widen_delay = 3
         self.addressMask = 0x7f000000
         self.flippedAddressMask = (self.addressMask^0xffffffff)
@@ -540,15 +436,22 @@ class AbstractExecution:
         # SVF exposes the ownership, but
         # the Python analysis must expire those objects at function exit.
         self.function_to_stack_obj_ids = {}
-        self.loop_stack_objects = {}
         self.scope_exit_objects = {}
 
-        # Used for tracking offsets for pointers
+        # Pointer offsets share immutable entries between node states.
         # This is because the current SVF architecture collapsed the array
         # So arry[10]; p = &array[2] and q = &p[3] will cause p, q and array to be the same Object ID
         # Cannot make p an ObjectID array + offset because it may cause address collision
-        self.pre_ptr_offset_trace = {}   # node -> {var_id: IntervalValue}
+        self.pre_ptr_offset_trace = {}   # node -> SharedAuxMap of AbstractValue offsets
         self.post_ptr_offset_trace = {}  # node -> {var_id: IntervalValue}
+
+        # Track the byte extent of stores only for programs that can havoc memory.
+        try:
+            self.svfir.getFunObjVar("__VERIFIER_nondet_memory")
+        except RuntimeError:
+            self.nondet_cell_ranges = None
+        else:
+            self.nondet_cell_ranges = {}
 
         # Pointer initialization is deliberately separate from AbstractValue.
         # A top interval can mean analysis imprecision; it must not be confused
@@ -556,10 +459,6 @@ class AbstractExecution:
         # Positive keys are SSA variable IDs; negative keys are memory-object IDs.
         self.pre_pointer_init_trace = {}
         self.post_pointer_init_trace = {}
-
-        # Allocation abstract state before/after each ICFG node
-        self.pre_alloc_count_trace = {}
-        self.post_alloc_count_trace = {}
 
         # Allocation abstract state before/after each ICFG node
         self.pre_alloc_count_trace = {}
@@ -578,6 +477,9 @@ class AbstractExecution:
         # For calls whose body is skipped, analogous to skipped_states
         self.skipped_lifetime_states = {}
         self.skipped_pointer_init_states = {}
+        self.skipped_ptr_offset_states = {}
+        self.skipped_alloc_count_states = {}
+        self.skipped_alloc_states = {}
 
         ###SVF SV-COMP-ADDITION
         # storing results here for now, feel free to replace or update how we store it
@@ -615,10 +517,8 @@ class AbstractExecution:
 
         self.threshold_widening = False
 
-    """
-    Initialize the WTO (Weak topological order) for each function.
-    """
     def initWto(self):
+        """Build the weak topological ordering for each defined function."""
         callgraphScc = pysvf.getCallGraphSCC()
         for node in self.svfir.getCallGraph().getNodes():
             if callgraphScc.isInCycle(node.getId()):
@@ -627,7 +527,7 @@ class AbstractExecution:
             assert isinstance(fun, pysvf.FunObjVar)
             if fun.isDeclaration():
                 continue
-            wto = ICFGWTO(self.icfg, self.icfg.getFunEntryICFGNode(fun))
+            wto = ICFGWTO(self.icfg.getFunEntryICFGNode(fun))
             wto.init()
             self.func_to_wto[fun] = wto
 
@@ -645,9 +545,6 @@ class AbstractExecution:
             extract_cycles(wto.components)
 
 
-    """
-    Placeholder for additional documentation or functionality.
-    """
     def getVirtualMemAddress(self, idx: int) -> int:
         return self.addressMask + idx
 
@@ -655,9 +552,9 @@ class AbstractExecution:
         """Add an object's base address to SVF's coarse may-be-dead set."""
         if base_obj is None:
             return
-        abstract_state.addToFreedAddrs(
-            self.getVirtualMemAddress(base_obj.getId())
-        )
+        address = self.getVirtualMemAddress(base_obj.getId())
+        abstract_state.addToFreedAddrs(address)
+        self.post_abs_trace.freed_candidates.add(address)
 
     def nativeObjectMayBeDead(self, abstract_state, addr, base_obj) -> bool:
         """Query both an exact address and its base in SVF's native set."""
@@ -758,8 +655,6 @@ class AbstractExecution:
             ):
                 loop_objects.add(obj_id)
 
-        self.loop_stack_objects[cycle] = loop_objects
-
         for source in cycle_nodes:
             for edge in source.getOutEdges():
                 destination = edge.getDstNode()
@@ -768,13 +663,13 @@ class AbstractExecution:
                         (source, destination), set()
                     ).update(loop_objects)
 
-    def joinPtrOffsetMaps(self, dst: Dict[int, pysvf.AbstractValue], src: Dict[int, pysvf.AbstractValue]):
-        """ Safely join dictionary-based offset traces """
-        for var_id, src_val in src.items():
-            if var_id not in dst:
-                dst[var_id] = src_val.clone()
-            else:
-                dst[var_id].join_with(src_val)
+    @staticmethod
+    def joinPointerOffset(old, incoming):
+        if old.equals(incoming):
+            return old
+        merged = old.clone()
+        merged.join_with(incoming)
+        return merged
 
     @staticmethod
     def joinPointerInit(lhs: PointerInit, rhs: PointerInit) -> PointerInit:
@@ -823,27 +718,19 @@ class AbstractExecution:
             return False
 
 
-    """
-    Handle the global ICFG node by initializing its abstract state and updating it based on its statements.
-
-    This function performs the following steps:
-    1. Initializes the abstract state for the global ICFG node in both pre- and post-abstract traces.
-    2. Sets the initial value of variable 0 to an address value of 0.
-    3. Iterates through all statements in the global ICFG node and updates the abstract state accordingly.
-    """
     def handleGlobalNode(self):
+        """Seed constants and execute global initializers."""
         global_node = self.icfg.getGlobalICFGNode()
 
         self.post_abs_trace[global_node] = AbstractState()
         self.pre_abs_trace[global_node] = self.post_abs_trace[global_node]
         self.post_abs_trace[global_node][0]  = AbstractValue(AddressValue(set()))
 
-        self.pre_lifetime_trace[global_node] = {}
-        self.post_lifetime_trace[global_node] = {}
+        self.pre_lifetime_trace[global_node] = SharedAuxMap()
+        self.post_lifetime_trace[global_node] = SharedAuxMap()
 
-        # Initialize the offset trace natively as standard Python dictionaries
-        self.pre_ptr_offset_trace[global_node] = {}
-        self.post_ptr_offset_trace[global_node] = {}
+        self.pre_ptr_offset_trace[global_node] = SharedAuxMap()
+        self.post_ptr_offset_trace[global_node] = SharedAuxMap()
         self.pre_pointer_init_trace[global_node] = {}
         self.post_pointer_init_trace[global_node] = {}
 
@@ -866,11 +753,6 @@ class AbstractExecution:
             self.updateAbsState(stmt)
 
 
-    """
-    Handle the WTO (Weak Topological Order) components.
-    This function iterates through the WTO components and handles them based on their type.
-    It calls the appropriate helper function for each component, such as handle_singleton_wto or handleCycleWto.
-    """
     def handleWtoComponents(self, wtoComps):
         for comp in wtoComps:
             if isinstance(comp, ICFGWTONode):
@@ -880,102 +762,69 @@ class AbstractExecution:
                 # Call the correct cycle handler
                 self.handleICFGCycle(comp)
 
-    """
-    Handle a function in the ICFG using WTO components and worklist algorithm.
-
-    This function processes a function by:
-    1. Building a set of WTO components for the function
-    2. Using a worklist algorithm to process nodes in topological order
-    3. Handling cycles and singleton nodes appropriately
-    4. Managing the flow between different components
-    """
     def handleFunction(self, funEntry: pysvf.ICFGNode):
         fun = funEntry.getFun()
         if fun is not None:
             self.visited.add(fun.getName())
 
         wto = self.func_to_wto.get(fun)
-        if wto:
+        if not wto:
+            return
+        if (fun.getName() == "main" and not fun.hasAddressTaken()
+                and fun not in self.recursive_funs and not self.call_site_stack):
+            self.handleMainWithRetirement(wto.components)
+        else:
             # Structurally delegate all traversal to the WTO components
             self.handleWtoComponents(wto.components)
 
-    """
-    Get the next nodes of a given ICFG node.
+    def handleMainWithRetirement(self, components):
+        """Keep state through its final reader in main's top-level WTO schedule."""
+        positions = {}
+        witness_inputs = {edge.getSrcNode() for head in self.cycle_head_to_cycle
+                          for edge in head.getInEdges()}
+        for index, component in enumerate(components):
+            nodes = (self.collectCycleNodes(component) if isinstance(component, ICFGWTOCycle)
+                     else (component.node,))
+            positions.update((node, index) for node in nodes)
 
-    This function returns the successor nodes of a given ICFG node by examining
-    its outgoing edges. It handles both intra-procedural edges and call-return edges.
+        retire_after = {}
+        for node, position in positions.items():
+            if isinstance(node, (pysvf.CallICFGNode, pysvf.FunEntryICFGNode, pysvf.FunExitICFGNode)):
+                continue
+            if node in witness_inputs or node in self.cycle_head_to_cycle:
+                continue
+            consumers = [edge.getDstNode() for edge in node.getOutEdges()]
+            if any(consumer not in positions for consumer in consumers):
+                continue
+            last_use = max([position, *(positions[consumer] for consumer in consumers)])
+            retire_after.setdefault(last_use, []).append(node)
 
-    :param node: The ICFG node whose successors are to be found
-    :type node: pysvf.ICFGNode
-    :return: List of successor nodes
-    :rtype: List[pysvf.ICFGNode]
-    """
-    def getNextNodes(self, node: pysvf.ICFGNode) -> List[pysvf.ICFGNode]:
-        out_edges = []
-        for edge in node.getOutEdges():
-            dst = edge.getDstNode()
-            if dst.getFun() == node.getFun():
-                out_edges.append(dst)
+        for index, component in enumerate(components):
+            self.handleWtoComponents((component,))
+            for node in retire_after.get(index, ()):
+                if self.post_abs_trace.pop(node, None) is not None:
+                    self.retired_post_nodes.add(node)
+                for trace in (self.pre_lifetime_trace, self.post_lifetime_trace,
+                              self.pre_ptr_offset_trace, self.post_ptr_offset_trace,
+                              self.pre_pointer_init_trace, self.post_pointer_init_trace,
+                              self.pre_alloc_count_trace, self.post_alloc_count_trace,
+                              self.node_to_alloc_state, self.skipped_states,
+                              self.skipped_lifetime_states, self.skipped_pointer_init_states,
+                              self.skipped_ptr_offset_states, self.skipped_alloc_count_states,
+                              self.skipped_alloc_states):
+                    trace.pop(node, None)
 
-        # Handle call-return edges
-        if isinstance(node, pysvf.CallICFGNode):
-            ret_node = node.getRetICFGNode()
-            out_edges.append(ret_node)
+    def _can_pack_post_state(self, node):
+        return (not isinstance(node, (pysvf.CallICFGNode, pysvf.GlobalICFGNode))
+                and node not in self.cycle_head_to_cycle)
 
-        return out_edges
-
-    """
-    Get the next nodes of a cycle.
-
-    This function returns the next nodes of a cycle by iterating through the cycle's components.
-    The next nodes of a cycle are the next nodes of the cycle nodes (including cycle head and cycle components)
-    that are located outside the cycle.
-
-    Inner cycles are skipped because their next nodes cannot be outside the outer cycle.
-    Only the next nodes of cycle nodes that point to nodes outside the cycle are included in cycleNext.
-
-    :param cycle: The WTO cycle whose next nodes are to be found
-    :type cycle: ICFGWTOCycle
-    :return: List of next nodes that are outside the cycle
-    :rtype: List[pysvf.ICFGNode]
-    """
-    def getNextNodesOfCycle(self, cycle: ICFGWTOCycle) -> List[pysvf.ICFGNode]:
-        cycle_nodes = set()
-
-        # Recursively collect every single node inside the entire cycle structure
-        def collect_nodes(c: ICFGWTOCycle):
-            cycle_nodes.add(c.head.node)
-            for comp in c.components:
-                if isinstance(comp, ICFGWTONode):
-                    cycle_nodes.add(comp.node)
-                elif isinstance(comp, ICFGWTOCycle):
-                    collect_nodes(comp)
-
-        collect_nodes(cycle)
-
-        out_edges = []
-
-        # Any edge coming from a node inside the cycle pointing to a node
-        # OUTSIDE the cycle is a valid exit path.
-        for node in cycle_nodes:
-            for next_node in self.getNextNodes(node):
-                if next_node not in cycle_nodes:
-                    out_edges.append(next_node)
-
-        return out_edges
-
-
-    """
-    Handle a singleton WTO
-    This function handles a node in the ICFG by merging the abstract states of its predecessors,
-    updating the abstract state based on the node's statements, and handling stub functions.
-    It also checks if the abstract state has reached a fixpoint and returns the result.
-    Return true means the abstract state has changed
-    Return false means the abstract state has reached a fixpoint or is infeasible
-
-    """
     def handleICFGNode(self, node: pysvf.ICFGNode):
-        is_feasible, self.pre_abs_trace[node] = self.mergeStatesFromPredecessors(node)
+        """Execute a node and report whether its feasible post-state changed."""
+        self.post_abs_trace.compact()
+        is_feasible, pre_state = self.mergeStatesFromPredecessors(node)
+        # Invariant export only reads pre-states at loop heads.
+        if node in self.cycle_head_to_cycle:
+            self.pre_abs_trace[node] = pre_state
 
         if isinstance(node, pysvf.CallICFGNode):
             callNode = node.asCall()
@@ -992,6 +841,8 @@ class AbstractExecution:
         if not is_feasible:
             self.infeasible_nodes.add(node)
             self.post_abs_trace.pop(node, None)
+            if node in self.ae_manager:
+                self.ae_manager.getAbsState(node).clear()
             return False
 
         self.infeasible_nodes.discard(node)
@@ -1001,23 +852,19 @@ class AbstractExecution:
         last_alloc_count = self.post_alloc_count_trace[node].copy() if node in self.post_alloc_count_trace else None
         last_pointer_init = self.post_pointer_init_trace.get(node, {}).copy()
 
-        last_ptr_offsets = None
-        if node in self.post_ptr_offset_trace:
-            last_ptr_offsets = {}
-            for k, v in self.post_ptr_offset_trace[node].items():
-                last_ptr_offsets[k] = v.clone()
+        last_ptr_offsets = self.post_ptr_offset_trace.get(node)
+        if last_ptr_offsets is not None:
+            last_ptr_offsets = last_ptr_offsets.copy()
 
-        self.post_abs_trace[node] = self.pre_abs_trace[node]
-        self.post_lifetime_trace[node] = self.pre_lifetime_trace.get(node, {}).copy()
+        self.post_abs_trace[node] = pre_state
+        self.post_lifetime_trace[node] = self.pre_lifetime_trace[node].copy()
         self.post_alloc_count_trace[node] = self.pre_alloc_count_trace.get(node, {}).copy()
         self.post_pointer_init_trace[node] = self.pre_pointer_init_trace.get(node, {}).copy()
 
-        self.post_ptr_offset_trace[node] = {}
-        for k, v in self.pre_ptr_offset_trace.get(node, {}).items():
-            self.post_ptr_offset_trace[node][k] = v.clone()
+        self.post_ptr_offset_trace[node] = self.pre_ptr_offset_trace[node].copy()
 
         try:
-            self.ae_manager.updateAbsState(node, self.pre_abs_trace[node])
+            self.ae_manager.updateAbsState(node, pre_state)
         except Exception:
             pass
 
@@ -1038,6 +885,10 @@ class AbstractExecution:
         if isinstance(node, pysvf.CallICFGNode):
             self.handleCallSite(node)
 
+        # Native helpers have consumed this state. The post-state retained above
+        # seeds them again on the next visit.
+        self.ae_manager.getAbsState(node).clear()
+
         abs_unchanged = (last_as is not None and self.post_abs_trace[node] == last_as)
         lifetime_unchanged = (last_lifetime is not None and self.post_lifetime_trace[node] == last_lifetime)
         alloc_count_unchanged = (last_alloc_count is not None and self.post_alloc_count_trace[node] == last_alloc_count)
@@ -1048,7 +899,7 @@ class AbstractExecution:
         ptr_offsets_unchanged = True
         if last_ptr_offsets is None or len(last_ptr_offsets) != len(self.post_ptr_offset_trace[node]):
             ptr_offsets_unchanged = False
-        else:
+        elif not last_ptr_offsets.shares_root(self.post_ptr_offset_trace[node]):
             for k, v in self.post_ptr_offset_trace[node].items():
                 old_v = last_ptr_offsets.get(k)
                 if old_v is None or not old_v.getInterval().equals(v.getInterval()):
@@ -1060,14 +911,6 @@ class AbstractExecution:
             return False
 
         return True
-    """
-    Handle a call site in the control flow graph
-
-    This function processes a call site by updating the abstract state, handling the called function,
-    and managing the call stack. It resumes the execution state after the function call.
-    return void
-    """
-
     ###SVF SV-COMP-ADDITION
     # The SV-COMP verification harness only. Anything absent records a gap, so the verdict
     # degrades to Unknown.
@@ -1134,9 +977,107 @@ class AbstractExecution:
             width = pysvf.IntervalValue(max(1, int(access_len_iv.lb())), int(access_len_iv.ub()))
         self.checkBufferOverflow(node, ptr_id, width)
 
+    def handleNondetMemory(self, node: pysvf.CallICFGNode):
+        """Havoc tracked cells overlapping the possible destination byte range."""
+        state = self.post_abs_trace[node]
+        pointer, size = node.getActualParms()
+        length = state.getVar(size.getId())
+        length = length.getInterval() if length.isInterval() else IntervalValue.top()
+        if length.is_zero():
+            self.resumeAfterUnanalysedCall(node)
+            return
+
+        dst = state.getVar(pointer.getId())
+        offsets = self.post_ptr_offset_trace[node]
+        offset = offsets.get(pointer.getId())
+        displacement = offset.getInterval() if offset is not None and offset.isInterval() else None
+        bases = {}
+        unknown_destination = not dst.isAddr() or dst.isInterval() or dst.getAddrs().empty()
+        if not unknown_destination:
+            for address in dst.getAddrs():
+                if address == 0 or state.isNullMem(address):
+                    continue
+                if state.isBlackHoleObjAddr(address):
+                    unknown_destination = True
+                    break
+                base = self.getBaseObjectFromAddress(state, address)
+                if base is None:
+                    unknown_destination = True
+                    break
+                base_id = base.getId()
+                if displacement is None and state.getIDFromAddr(address) == base_id:
+                    bases.setdefault(base_id, IntervalValue(0, 0))
+                else:
+                    bases[base_id] = displacement
+
+        self._checkExternalBufferAccess(node, pointer.getId(), length)
+        self.forgetMemory(node, None if unknown_destination else bases, length)
+        self.resumeAfterUnanalysedCall(node)
+
+    # Reserve the unknown address key for writes that could initialize a cell
+    # which has no entry in the memory map yet.
+    UNKNOWN_MEMORY_WRITE = -pysvf.BlackHoleObjAddr
+
+    def forgetMemory(self, node, bases=None, length=None):
+        """Forget affected memory cells; an unknown destination may alias any mutable cell."""
+        state = self.post_abs_trace[node]
+        offsets = self.post_ptr_offset_trace[node]
+        if bases is None:
+            self.setPointerInitState(node, self.UNKNOWN_MEMORY_WRITE, PointerInit.MAYBE_INITIALIZED)
+        for obj_id, value in state.getLocToVal().items():
+            obj = self.svfir.getGNode(obj_id)
+            if not isinstance(obj, (pysvf.BaseObjVar, pysvf.GepObjVar)):
+                continue
+            base = self.svfir.getBaseObject(obj_id)
+            if base is None or base.isConstDataOrConstGlobal():
+                continue
+            if bases is not None and (base.getId() not in bases or not self.nondetWriteOverlaps(
+                    obj, base, bases[base.getId()], length)):
+                continue
+
+            if value.isAddr() or self.isPointerTyped(obj):
+                # A partial or conditional write may preserve an old target.
+                addresses = {pysvf.NullMemAddr, pysvf.BlackHoleObjAddr}
+                if value.isAddr():
+                    addresses.update(value.getAddrs())
+                reset = AbstractValue(AddressValue(addresses))
+                if value.isInterval():
+                    reset.join_with(AbstractValue(IntervalValue.top()))
+            else:
+                reset = AbstractValue(IntervalValue.top())
+            address = self.getVirtualMemAddress(obj_id)
+            state.store(address, reset)
+            canonical_key = -self._getCanonicalMemObjId(state, address)
+            if reset.isAddr():
+                self.setPointerInitState(node, canonical_key, PointerInit.MAYBE_INITIALIZED)
+            for key in {-address, canonical_key}:
+                if reset.isAddr() or key in offsets:
+                    offsets[key] = AbstractValue(IntervalValue.top())
+
+    def nondetWriteOverlaps(self, obj, base, displacement, length):
+        if displacement is None or self.intervalIsEmpty(displacement) or self.intervalIsEmpty(length):
+            return True
+        if (displacement.lb().is_infinity or displacement.ub().is_infinity
+                or length.lb().is_infinity or length.ub().is_infinity or int(length.lb()) < 0):
+            return True
+        if obj == base:
+            # A base cell can summarize the entire object, including its fields.
+            extent = self._getObjByteSizeInterval(base)
+            if extent is None or extent.ub().is_infinity:
+                return True
+            lower, end = 0, int(extent.ub())
+        else:
+            # Use offsets of actual stores. Merely forming a byte pointer can
+            # produce an SVF field ID that does not match that byte position.
+            stored_bytes = self.nondet_cell_ranges.get(obj.getId())
+            if stored_bytes is None or stored_bytes.lb().is_infinity or stored_bytes.ub().is_infinity:
+                return True
+            lower, end = int(stored_bytes.lb()), int(stored_bytes.ub()) + 1
+        return int(displacement.lb()) < end and lower < int(displacement.ub()) + int(length.ub())
+
     def handleMemoryCall(self, node: pysvf.CallICFGNode, fun_name: str):
         abstract_state = self.post_abs_trace.get(node)
-        ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+        ptr_offsets = self.post_ptr_offset_trace[node]
         parms = node.getActualParms()
 
         if abstract_state is not None and len(parms) >= 1:
@@ -1211,13 +1152,13 @@ class AbstractExecution:
                     self.skipped_states[ret][lhs_id] = abstract_state[lhs_id].clone()
                 if dst_id in ptr_offsets:
                     ptr_offsets[lhs_id] = ptr_offsets[dst_id].clone()
-                    if hasattr(self, "skipped_ptr_offset_states") and ret in self.skipped_ptr_offset_states:
+                    if ret in self.skipped_ptr_offset_states:
                         self.skipped_ptr_offset_states[ret][lhs_id] = ptr_offsets[lhs_id].clone()
 
     def handleLibcStringCall(self, node: pysvf.CallICFGNode, fun_name: str):
         """Model standard libc string, memory comparison, and integer conversion calls."""
         abstract_state = self.post_abs_trace.get(node)
-        ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+        ptr_offsets = self.post_ptr_offset_trace[node]
         parms = node.getActualParms()
         ret = node.getRetICFGNode()
         lhs_id = ret.getActualRet().getId() if (ret is not None and ret.getActualRet() is not None) else None
@@ -1357,19 +1298,19 @@ class AbstractExecution:
                 self.skipped_states[ret][lhs_id] = ret_val.clone()
             if ret_offset is not None:
                 ptr_offsets[lhs_id] = ret_offset.clone()
-                if hasattr(self, "skipped_ptr_offset_states") and ret in self.skipped_ptr_offset_states:
+                if ret in self.skipped_ptr_offset_states:
                     self.skipped_ptr_offset_states[ret][lhs_id] = ret_offset.clone()
 
     def computeUnreachableNodes(self):
         """Nodes with no live path in: every incoming edge comes from an unreachable node.
         Starts from the infeasible nodes and propagates forward. Analysed nodes are excluded.
         """
-        unreachable = {node for node in self.infeasible_nodes
-                       if node not in self.post_abs_trace}
+        reached = self.post_abs_trace.keys() | self.retired_post_nodes
+        unreachable = self.infeasible_nodes - reached
         # Nodes with no in-edges are unreachable unless they're a walk start point.
         # Add them to the starting set, since propagation can't discover them.
         for node in self.icfg.getNodes():
-            if node in self.post_abs_trace or node in unreachable:
+            if node in reached or node in unreachable:
                 continue
             if isinstance(node, (pysvf.FunEntryICFGNode, pysvf.GlobalICFGNode)):
                 continue
@@ -1382,7 +1323,7 @@ class AbstractExecution:
             if isinstance(node, pysvf.CallICFGNode):
                 successors.append(node.getRetICFGNode())
             for dst in successors:
-                if dst is None or dst in self.post_abs_trace or dst in unreachable:
+                if dst is None or dst in reached or dst in unreachable:
                     continue
                 if self.isUnreachableGiven(dst, unreachable):
                     unreachable.add(dst)
@@ -1401,13 +1342,14 @@ class AbstractExecution:
     def finaliseGaps(self):
         """Turn the deferred orphans into gaps, keeping only those that are not proofs."""
         self.unreachable_nodes = self.computeUnreachableNodes()
+        reached = self.post_abs_trace.keys() | self.retired_post_nodes
         for block in self.orphan_nodes:
-            if block in self.post_abs_trace:
+            if block in reached:
                 continue  # a later iteration gave it a state after all
             if isinstance(block, pysvf.RetICFGNode) and block.getCallICFGNode() in self.unreachable_nodes:
                 continue
             pending = [edge.getSrcNode() for edge in block.getInEdges()
-                       if edge.getSrcNode() not in self.post_abs_trace
+                       if edge.getSrcNode() not in reached
                        and edge.getSrcNode() not in self.unreachable_nodes]
             if pending:
                 self.recordGap(f"node {block.getId()} has {len(pending)} "
@@ -1425,11 +1367,6 @@ class AbstractExecution:
             self.results["global_memory_gaps"].append(reason)
         else:
             self.results["memory_gaps"].append(reason)
-
-    def stopIfMemoryRun(self):
-        """Stop at a dropped call in a memory run: its verdict is already Unknown."""
-        if self.stop_on_gap:
-            raise AnalysisIncomplete(self.results["incomplete"][-1])
 
     def markCallNeverReturns(self, node: pysvf.CallICFGNode):
         """The callee cannot return, so the code after the call is unreachable, not missing."""
@@ -1458,15 +1395,7 @@ class AbstractExecution:
         self.skipped_pointer_init_states[ret] = (
             self.post_pointer_init_trace.get(node, {}).copy()
         )
-        if not hasattr(self, "skipped_ptr_offset_states"):
-            self.skipped_ptr_offset_states = {}
-        if not hasattr(self, "skipped_alloc_count_states"):
-            self.skipped_alloc_count_states = {}
-        if not hasattr(self, "skipped_alloc_states"):
-            self.skipped_alloc_states = {}
-        self.skipped_ptr_offset_states[ret] = {
-            k: v.clone() for k, v in self.post_ptr_offset_trace.get(node, {}).items()
-        }
+        self.skipped_ptr_offset_states[ret] = self.post_ptr_offset_trace[node].copy()
         self.skipped_alloc_count_states[ret] = (
             self.post_alloc_count_trace.get(node, {}).copy()
         )
@@ -1581,6 +1510,8 @@ class AbstractExecution:
 
         if fun_name in ["OVERFLOW", "svf_assert", "svf_assert_eq"]:
             self.handleStubFunction(node)
+        elif fun_name == "__VERIFIER_nondet_memory" and len(node.getActualParms()) == 2:
+            self.handleNondetMemory(node)
         elif fun_name in ["nd", "rand"] or fun_name.startswith("__VERIFIER_nondet_"):
             if node.getRetICFGNode() and node.getRetICFGNode().getActualRet():
                 lhs_id = node.getRetICFGNode().getActualRet().getId()
@@ -1594,8 +1525,6 @@ class AbstractExecution:
                     self.post_abs_trace[node][lhs_id] = AbstractValue(IntervalValue(0, 65535))
                 elif fun_name in ("__VERIFIER_nondet_short",):
                     self.post_abs_trace[node][lhs_id] = AbstractValue(IntervalValue(-32768, 32767))
-                elif fun_name in ("__VERIFIER_nondet_uint", "__VERIFIER_nondet_ulong", "__VERIFIER_nondet_size_t"):
-                    self.post_abs_trace[node][lhs_id] = AbstractValue(IntervalValue.top())
                 else:
                     self.post_abs_trace[node][lhs_id] = AbstractValue(IntervalValue.top())
             self.resumeAfterUnanalysedCall(node)
@@ -1637,10 +1566,9 @@ class AbstractExecution:
             old_entry_lifetime = self.post_lifetime_trace.get(fun_entry, {}).copy() if fun_entry in self.post_lifetime_trace else None
             old_entry_alloc_count = self.post_alloc_count_trace.get(fun_entry, {}).copy() if fun_entry in self.post_alloc_count_trace else None
             old_entry_pointer_init = self.post_pointer_init_trace.get(fun_entry, {}).copy() if fun_entry in self.post_pointer_init_trace else None
-            old_entry_offsets = (
-                {k: v.clone() for k, v in self.post_ptr_offset_trace[fun_entry].items()}
-                if fun_entry in self.post_ptr_offset_trace else None
-            )
+            old_entry_offsets = self.post_ptr_offset_trace.get(fun_entry)
+            if old_entry_offsets is not None:
+                old_entry_offsets = old_entry_offsets.copy()
 
             # Fast-path: Only analyze the callee if the incoming state shifted across any domain
             is_feasible, merged_as = self.mergeStatesFromPredecessors(fun_entry)
@@ -1674,29 +1602,8 @@ class AbstractExecution:
                 self.handleFunction(fun_entry)
                 self.call_site_stack.pop()
 
-    """
-    Handle stub functions such as 'svf_assert' and 'OVERFLOW'.
-
-    This function processes specific stub functions in the program's control flow graph (CFG)
-    to validate assertions or detect buffer overflows. It performs the following tasks:
-
-    1. For 'svf_assert':
-       - Adds the call node to the set of assertion points.
-       - Checks the abstract state of the argument to determine if the assertion is valid.
-       - If the assertion is invalid or unsatisfiable, raises an error.
-
-    2. For 'OVERFLOW':
-       - Adds the call node to the set of assertion points.
-       - Checks if the right-hand side (RHS) value is an address.
-       - Iterates through the addresses to calculate the access offset and compare it
-         with the object size to detect buffer overflows.
-       - If a buffer overflow is detected, records the overflow node and prints a success message.
-       - If no overflow is detected, raises an error.
-
-    :param call_node: The call node representing the stub function in the CFG.
-    :type call_node: pysvf.CallICFGNode
-    """
     def handleStubFunction(self, callNode: pysvf.CallICFGNode):
+        """Validate `svf_assert` and `OVERFLOW` test stubs."""
         # Get the callee function associated with the call site
         if callNode.getCalledFunction().getName() == "svf_assert":
             self.assert_points.add(callNode)
@@ -1749,9 +1656,7 @@ class AbstractExecution:
             else:
                 log(f"Your implementation failed to detect the buffer overflow! {callNode}")
                 assert False
-    """
-    Join Lifetime
-    """
+
     def joinLifetime(self, lhs: Lifetime, rhs: Lifetime) -> Lifetime:
         if lhs == rhs:
             return lhs
@@ -1759,27 +1664,11 @@ class AbstractExecution:
         # disagreement means the object may or may not be freed
         return Lifetime.MAY_FREED
 
-    def joinLifetimeMaps(self, dst, src):
-        for obj_id, src_state in src.items():
-            if obj_id not in dst:
-                dst[obj_id] = src_state
-            else:
-                dst[obj_id] = self.joinLifetime(
-                    dst[obj_id],
-                    src_state
-                )
-
-    """
-    Join Allocation
-    """
     def joinAllocCount(self, lhs: AllocationCount,
                    rhs: AllocationCount) -> AllocationCount:
 
         if lhs == rhs:
             return lhs
-
-        if lhs == AllocationCount.MANY or rhs == AllocationCount.MANY:
-            return AllocationCount.MANY
 
         # ZERO ⊔ ONE means there may be zero or one allocation.
         # With this small domain, conservatively promote it.
@@ -1792,43 +1681,24 @@ class AbstractExecution:
             else:
                 dst[obj_id] = self.joinAllocCount(dst[obj_id], src_count)
 
-    """
-    Merge abstract states from the predecessors of a given ICFG node.
-
-    This function collects and combines the abstract states from all incoming edges
-    of the specified ICFG node. It ensures that the abstract state of the current node
-    is consistent with the states of its predecessors. The merging process involves
-    joining the abstract states from all valid incoming edges.
-
-    Steps:
-    1. Initialize an empty abstract state and a counter for valid incoming edges.
-    2. Iterate through all incoming edges of the given block:
-       - If the source node of the edge has a post-abstract state, process the edge.
-       - For intra-procedural edges with conditions, check branch feasibility.
-       - If the branch is feasible, join the source's abstract state with the current state.
-       - For inter-procedural or unconditional edges, directly join the source's state.
-    3. If no valid incoming edges are found, print an error and return failure.
-    4. Return a tuple indicating whether the merge was successful and the merged abstract state.
-
-    :param block: The ICFG node whose predecessors' states are to be merged.
-    :type block: pysvf.ICFGNode
-    :return: A tuple (is_feasible, merged_state), where:
-             - is_feasible (bool): True if at least one predecessor exists, False otherwise.
-             - merged_state (AbstractState): The resulting merged abstract state.
-    """
     def mergeStatesFromPredecessors(self, block: pysvf.ICFGNode):
+        """Join feasible incoming states, returning (False, None) if none are available.
+
+        On success, stage the auxiliary pre-states and return (True, merged_state).
+        """
         in_edge_num = 0
         unanalysed_preds = 0
         abstract_state = pysvf.AbstractState()
 
         merged_alloc_state = {}
-        merged_lifetime = {}
+        merged_lifetime = SharedAuxMap()
         merged_alloc_count = {}
-        merged_ptr_offsets = {}
+        merged_ptr_offsets = SharedAuxMap()
         feasible_pointer_init_states = []
         preserved_caller_pointer_init = {}
 
         common_vars = None
+        first_feasible_state = None
 
         is_ret_node = isinstance(block, pysvf.RetICFGNode)
         call_node = block.getCallICFGNode() if is_ret_node else None
@@ -1847,60 +1717,51 @@ class AbstractExecution:
             if is_ret_node and src == call_node and callee_analyzed:
                 continue
 
+            if src in self.retired_post_nodes:
+                raise RuntimeError(f"Retired state {src.getId()} still needed by {block.getId()}")
+
             if src in self.post_abs_trace:
                 src_alloc = self.node_to_alloc_state.get(src, {})
-                src_lifetime = self.post_lifetime_trace.get(src, {}).copy()
+                src_lifetime = self.post_lifetime_trace.get(src, {})
                 src_alloc_count = self.post_alloc_count_trace.get(src, {})
-                src_ptr_offsets = self.post_ptr_offset_trace.get(src, {})
+                src_ptr_offsets = self.post_ptr_offset_trace[src]
                 src_pointer_init = self.post_pointer_init_trace.get(src, {})
 
-                src_state = self.post_abs_trace[src].clone()
-                for obj_id in self.scope_exit_objects.get((src, block), set()):
-                    if obj_id in src_lifetime:
-                        src_lifetime[obj_id] = Lifetime.MAY_FREED
+                src_state = self.post_abs_trace[src]
+                exiting_objects = self.scope_exit_objects.get((src, block))
+                if exiting_objects:
+                    src_lifetime = src_lifetime.copy()
+                    for obj_id in exiting_objects:
+                        if obj_id in src_lifetime:
+                            src_lifetime[obj_id] = Lifetime.MAY_FREED
 
-                edge_feasible = False
-                state_for_intersect = src_state
+                edge_state = src_state
+                edge_offsets = src_ptr_offsets
+                if isinstance(edge, pysvf.IntraCFGEdge) and edge.getCondition():
+                    edge_state = src_state.clone()
+                    edge_offsets = src_ptr_offsets.copy()
+                    self.post_ptr_offset_trace[src] = edge_offsets
+                    try:
+                        if not self.isBranchFeasible(edge, edge_state):
+                            continue
+                    finally:
+                        self.post_ptr_offset_trace[src] = src_ptr_offsets
 
-                if isinstance(edge, pysvf.IntraCFGEdge):
-                    if edge.getCondition():
-                        tmp_es = src_state.clone()
-                        tmp_offsets = {k: v.clone() for k, v in src_ptr_offsets.items()}
-                        old_post_offsets = self.post_ptr_offset_trace.get(src)
-                        self.post_ptr_offset_trace[src] = tmp_offsets
+                abstract_state.joinWith(edge_state)
+                merged_ptr_offsets.merge(edge_offsets, self.joinPointerOffset)
+                in_edge_num += 1
+                feasible_pointer_init_states.append(src_pointer_init.copy())
+                for obj_id, addr in src_alloc.items():
+                    merged_alloc_state[obj_id] = addr
+                merged_lifetime.merge(src_lifetime, self.joinLifetime)
+                self.joinAllocCountMaps(merged_alloc_count, src_alloc_count)
 
-                        if self.isBranchFeasible(edge, tmp_es):
-                            abstract_state.joinWith(tmp_es)
-                            self.joinPtrOffsetMaps(merged_ptr_offsets, tmp_offsets)
-                            in_edge_num += 1
-                            edge_feasible = True
-                            state_for_intersect = tmp_es
-
-                        if old_post_offsets is not None:
-                            self.post_ptr_offset_trace[src] = old_post_offsets
-                    else:
-                        abstract_state.joinWith(src_state)
-                        self.joinPtrOffsetMaps(merged_ptr_offsets, src_ptr_offsets)
-                        in_edge_num += 1
-                        edge_feasible = True
+                if first_feasible_state is None:
+                    first_feasible_state = edge_state
                 else:
-                    abstract_state.joinWith(src_state)
-                    self.joinPtrOffsetMaps(merged_ptr_offsets, src_ptr_offsets)
-                    in_edge_num += 1
-                    edge_feasible = True
-
-                if edge_feasible:
-                    feasible_pointer_init_states.append(src_pointer_init.copy())
-                    for obj_id, addr in src_alloc.items():
-                        merged_alloc_state[obj_id] = addr
-                    self.joinLifetimeMaps(merged_lifetime, src_lifetime)
-                    self.joinAllocCountMaps(merged_alloc_count, src_alloc_count)
-
-                    cur_vars = set(state_for_intersect.getVarToVal().keys())
                     if common_vars is None:
-                        common_vars = cur_vars
-                    else:
-                        common_vars.intersection_update(cur_vars)
+                        common_vars = set(first_feasible_state.getVarToVal())
+                    common_vars.intersection_update(edge_state.getVarToVal())
 
             elif edge.getSrcNode() not in self.infeasible_nodes:
                 unanalysed_preds += 1
@@ -1989,15 +1850,14 @@ class AbstractExecution:
             ).copy()
 
         if block in self.skipped_states:
+            if first_feasible_state is not None and common_vars is None:
+                common_vars = set(first_feasible_state.getVarToVal())
             abstract_state.joinWith(self.skipped_states[block])
-            self.joinLifetimeMaps(merged_lifetime, self.skipped_lifetime_states.get(block, {}))
-            if hasattr(self, "skipped_ptr_offset_states"):
-                self.joinPtrOffsetMaps(merged_ptr_offsets, self.skipped_ptr_offset_states.get(block, {}))
-            if hasattr(self, "skipped_alloc_count_states"):
-                self.joinAllocCountMaps(merged_alloc_count, self.skipped_alloc_count_states.get(block, {}))
-            if hasattr(self, "skipped_alloc_states"):
-                for obj_id, addr in self.skipped_alloc_states.get(block, {}).items():
-                    merged_alloc_state[obj_id] = addr
+            merged_lifetime.merge(self.skipped_lifetime_states[block], self.joinLifetime)
+            merged_ptr_offsets.merge(self.skipped_ptr_offset_states[block], self.joinPointerOffset)
+            self.joinAllocCountMaps(merged_alloc_count, self.skipped_alloc_count_states.get(block, {}))
+            for obj_id, addr in self.skipped_alloc_states.get(block, {}).items():
+                merged_alloc_state[obj_id] = addr
             feasible_pointer_init_states.append(
                 self.skipped_pointer_init_states.get(block, {}).copy()
             )
@@ -2064,6 +1924,13 @@ class AbstractExecution:
     }
     UNSIGNED_ICMP = {Predicate.ICMP_ULT, Predicate.ICMP_ULE,
                      Predicate.ICMP_UGT, Predicate.ICMP_UGE}
+    SIGNED_ICMP = {Predicate.ICMP_SLT, Predicate.ICMP_SLE,
+                   Predicate.ICMP_SGT, Predicate.ICMP_SGE}
+    ORDERED_ICMP = SIGNED_ICMP | UNSIGNED_ICMP
+    STRICT_ICMP = {Predicate.ICMP_SLT, Predicate.ICMP_SGT,
+                   Predicate.ICMP_ULT, Predicate.ICMP_UGT}
+    GREATER_ICMP = {Predicate.ICMP_SGT, Predicate.ICMP_SGE,
+                    Predicate.ICMP_UGT, Predicate.ICMP_UGE}
 
     @staticmethod
     def intervalIsEmpty(iv: pysvf.IntervalValue) -> bool:
@@ -2127,6 +1994,8 @@ class AbstractExecution:
             elif v0.isAddr() and v1.isAddr():
                 addrs0 = set(v0.getAddrs())
                 addrs1 = set(v1.getAddrs())
+                if pysvf.BlackHoleObjAddr in addrs0 or pysvf.BlackHoleObjAddr in addrs1:
+                    return True
                 common_bases = addrs0.intersection(addrs1)
 
                 # Different objects cannot be equal.
@@ -2185,12 +2054,10 @@ class AbstractExecution:
         if self.intervalIsEmpty(i0) or self.intervalIsEmpty(i1):
             return True
 
-        # Unsigned order only agrees with signed order when both sides are non-negative.
-        zero = pysvf.BoundedInt(0)
-        if predicate in self.UNSIGNED_ICMP and not (i0.lb() >= zero and i1.lb() >= zero):
-            return True
-
-        refined_pair = self.refineIntervalPair(predicate, i0, i1)
+        if predicate in self.ORDERED_ICMP:
+            refined_pair = self.refineIntegerOrder(cmp, predicate, i0, i1)
+        else:
+            refined_pair = self.refineIntegerEquality(cmp, predicate, i0, i1)
         if refined_pair is None:
             return True
         r0, r1 = refined_pair
@@ -2206,27 +2073,14 @@ class AbstractExecution:
 
 
     def refineLoadedCellOffset(self, var, cmp, refined, ptr_offsets, abstract_state):
-        """Helper to write the narrowed offset back to the stack pointer cell."""
-        in_edges = var.getInEdges()
-        if len(in_edges) == 0:
-            return
-        load = in_edges[0]
-        if not isinstance(load, pysvf.LoadStmt):
-            return
-        if not self.loadReachesCmpUnmodified(load, cmp):
-            return
-
-        pointer = abstract_state.getVar(load.getRHSVarID())
-        if not pointer.isAddr():
-            return
-
-        addrs = list(pointer.getAddrs())
-        if len(addrs) != 1:
+        """Write the narrowed offset back to the loaded pointer cell."""
+        address = self.refinableLoadedAddress(var, cmp, abstract_state)
+        if address is None:
             return
 
         # Write the narrowed offset back to both raw and canonical memory key trackers
-        mem_key = -addrs[0]
-        canon_key = -self._getCanonicalMemObjId(abstract_state, addrs[0])
+        mem_key = -address
+        canon_key = -self._getCanonicalMemObjId(abstract_state, address)
         ptr_offsets[mem_key] = pysvf.AbstractValue(refined)
         ptr_offsets[canon_key] = pysvf.AbstractValue(refined)
 
@@ -2299,32 +2153,31 @@ class AbstractExecution:
             return False
         return not any(isinstance(st, pysvf.StoreStmt) for st in tail[after:])
 
-    def refineLoadedCell(self, var, cmp, refined, abstract_state):
-        """Also narrow the memory cell the compared value was loaded from. At -O0 each use
-        re-loads it, so narrowing only the loaded value would be lost."""
+    def refinableLoadedAddress(self, var, cmp, abstract_state):
+        """Find the single concrete cell that supplies an unmodified loaded value."""
         in_edges = var.getInEdges()
         if len(in_edges) == 0:
-            return
+            return None
         load = in_edges[0]
-        if not isinstance(load, pysvf.LoadStmt):
-            return
-        if not self.loadReachesCmpUnmodified(load, cmp):
-            return
+        if not isinstance(load, pysvf.LoadStmt) or not self.loadReachesCmpUnmodified(load, cmp):
+            return None
         pointer = abstract_state.getVar(load.getRHSVarID())
         if not pointer.isAddr():
-            return
+            return None
         addrs = list(pointer.getAddrs())
-        if len(addrs) != 1:
-            # may-alias: we do not know which cell was read, so narrow nothing
-            return
-        abstract_state.store(addrs[0], AbstractValue(refined))
+        # A single SVF address can represent multiple concrete cells. The
+        # comparison constrains the one loaded value, not the whole summary.
+        if len(addrs) != 1 or self.needsWeakUpdate(abstract_state, addrs):
+            return None
+        return addrs[0]
 
-
-
-
+    def refineLoadedCell(self, var, cmp, refined, abstract_state):
+        """Write back the narrowed value so later loads at -O0 retain it."""
+        address = self.refinableLoadedAddress(var, cmp, abstract_state)
+        if address is not None:
+            abstract_state.store(address, AbstractValue(refined))
 
     def ensureAllAssertsValidated(self):
-        svf_assert_to_be_verified = 0
         overflow_assert_to_be_verified = 0
 
         for node in self.svfir.getICFG().getNodes():
@@ -2333,12 +2186,8 @@ class AbstractExecution:
                 if called_function:
                     function_name = called_function.getName()
                     if function_name in ["svf_assert", "OVERFLOW"]:
-                        if function_name == "svf_assert":
-                            svf_assert_to_be_verified += 1
-                        elif function_name == "OVERFLOW":
+                        if function_name == "OVERFLOW":
                             overflow_assert_to_be_verified += 1
-                        else:
-                            pass
 
                         if node not in self.assert_points:
                             raise AssertionError(
@@ -2351,22 +2200,8 @@ class AbstractExecution:
 
 
 
-    """
-    Perform the main analysis of the program.
-
-    This function initializes the Weak Topological Order (WTO) for all functions,
-    processes the global ICFG node, and analyzes the main function if it exists.
-    It ensures that the abstract states are properly initialized and updated
-    throughout the analysis.
-
-    Steps:
-    1. Initialize the WTO for all functions in the program.
-    2. Process the global ICFG node to initialize its abstract state.
-    3. If the main function exists:
-       - Initialize its arguments as top to represent all possible inputs.
-       - Process its WTO components to analyze its control flow.
-    """
     def analyse(self):
+        """Analyse global initializers and main, then report the reachable findings."""
         log("Entering Debugging")
         self.initWto()
         self.handleGlobalNode()
@@ -2381,12 +2216,13 @@ class AbstractExecution:
             self.handleFunction(self.icfg.getFunEntryICFGNode(main_fun))
 
             self.finaliseGaps()
+            reached = self.post_abs_trace.keys() | self.retired_post_nodes
 
             # Filter out any bugs recorded on nodes that turned out to be infeasible after narrowing
             for key in ("bufferoverflow", "nulldereference", "invaliddereference", "useafterfree", "doublefree", "badfree"):
                 self.results[key] = [
                     n for n in self.results[key]
-                    if (n.getICFGNode() if isinstance(n, pysvf.SVFStmt) else n) in self.post_abs_trace
+                    if (n.getICFGNode() if isinstance(n, pysvf.SVFStmt) else n) in reached
                     and (n.getICFGNode() if isinstance(n, pysvf.SVFStmt) else n) not in self.infeasible_nodes
                 ]
 
@@ -2427,10 +2263,6 @@ class AbstractExecution:
         self.buf_overflow_helper.printReport()
 
 
-    """
-    Update the abstract state based on the given statement.
-    This function updates the abstract state based on the given statement.
-    """
     def updateAbsState(self, stmt:pysvf.SVFStmt):
         if isinstance(stmt, pysvf.AddrStmt):
             self.updateStateOnAddr(stmt)
@@ -2463,29 +2295,11 @@ class AbstractExecution:
         else:
             raise AssertionError("Unhandled statement type")
 
-    """
-    Initialize an object variable in the abstract state.
-
-    This function determines the initial abstract value for a given object variable
-    based on its type and properties. It handles various types of object variables,
-    including constants, global variables, and complex structures, and assigns
-    appropriate abstract values such as intervals or addresses.
-
-    Steps:
-    1. Retrieve the base object associated with the given object variable.
-    2. Check the type of the object variable:
-       - For constant integer or floating-point variables, return their exact value as an interval.
-       - For null pointers, return an interval representing zero.
-       - For global variables, return an address value based on a virtual memory address.
-       - For constant arrays or structures, return a top interval to represent unknown values.
-    3. For other types of object variables, return an address value based on a virtual memory address.
-
-    :param obj_var: The object variable to initialize.
-    :type obj_var: pysvf.ObjVar
-    :return: The initialized abstract value for the object variable.
-    :rtype: pysvf.AbstractValue
-    """
     def initObjVar(self, objVar: pysvf.ObjVar):
+        """Return an interval for numeric constants and an address for null or storage.
+
+        Constant data without a scalar model gets an unknown interval.
+        """
         try:
             var_id = objVar.getId()
             obj = self.svfir.getBaseObject(var_id).asBaseObjVar()
@@ -2508,8 +2322,6 @@ class AbstractExecution:
                 elif isinstance(objVar, pysvf.GlobalObjVar):
                     return AddressValue(self.getVirtualMemAddress(var_id))
 
-                elif obj.isConstantArray() or obj.isConstantStruct():
-                    return IntervalValue.top()
                 else:
                     return IntervalValue.top()
             else:
@@ -2559,7 +2371,7 @@ class AbstractExecution:
                         self.alloc_size_trace[obj_id] = size_iv
 
         ## Tracking pointers offset
-        ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+        ptr_offsets = self.post_ptr_offset_trace[node]
         ptr_offsets[addr.getLHSVarID()] = AbstractValue(pysvf.IntervalValue(0, 0))
         self.setPointerInitState(
             node, addr.getLHSVarID(), PointerInit.INITIALIZED
@@ -2596,18 +2408,138 @@ class AbstractExecution:
             size_iv = pysvf.IntervalValue(zero, size_iv.ub())
         return size_iv
 
-    def unsignedCompare(self, predicate, lhs, rhs):
-        """Unsigned compare over signed intervals; only decidable when both sides are non-negative."""
-        zero = pysvf.BoundedInt(0)
-        if not (lhs.lb() >= zero and rhs.lb() >= zero):
+    def integerCmpModulus(self, cmp):
+        res_id = cmp.getResId()
+        if res_id not in self.integer_cmp_moduli:
+            # PySVF exposes the allocation size of a type, not its LLVM bit
+            # width. For example, i1 and i8 both occupy a byte.
+            match = re.search(r"= icmp \w+ i([1-9][0-9]*)\b", cmp.getRes().toString())
+            width = int(match[1]) if match else 0
+            self.integer_cmp_moduli[res_id] = 1 << width if 0 < width <= 64 else None
+        return self.integer_cmp_moduli[res_id]
+
+    @staticmethod
+    def integerResidueRanges(interval, modulus, bias=0):
+        """At most two sorted ranges of residues, with an optional sign-bit bias."""
+        lower, upper = interval.lb(), interval.ub()
+        if not lower.is_infinity and not upper.is_infinity:
+            low, high = int(lower) + bias, int(upper) + bias
+            first_period, first = divmod(low, modulus)
+            last_period, last = divmod(high, modulus)
+            if first_period == last_period:
+                return ((first, last),)
+            if high - low < modulus - 1:
+                return ((0, last), (first, modulus - 1))
+        return ((0, modulus - 1),)
+
+    @staticmethod
+    def restrictIntegerInterval(interval, modulus, minimum, maximum, bias=0):
+        """Narrow the original interval to the hull of the allowed residues."""
+        if minimum > maximum:
+            return IntervalValue.bottom()
+        lower, upper = interval.lb(), interval.ub()
+        first = None
+        last = None
+        if not lower.is_infinity:
+            period, residue = divmod(int(lower) + bias, modulus)
+            first = (period * modulus + max(residue, minimum) if residue <= maximum
+                     else (period + 1) * modulus + minimum)
+            first -= bias
+        if not upper.is_infinity:
+            period, residue = divmod(int(upper) + bias, modulus)
+            last = (period * modulus + min(residue, maximum) if residue >= minimum
+                    else (period - 1) * modulus + maximum)
+            last -= bias
+        if first is not None and last is not None and first > last:
+            return IntervalValue.bottom()
+        # PySVF cannot store an endpoint outside the signed 64-bit domain.
+        if first is not None and first < 1 << 63:
+            lower = pysvf.BoundedInt(first)
+        if last is not None and last >= -(1 << 63):
+            upper = pysvf.BoundedInt(last)
+        return IntervalValue(lower, upper)
+
+    def refineIntegerOrder(self, cmp, predicate, lhs, rhs):
+        modulus = self.integerCmpModulus(cmp)
+        if modulus is None or not (lhs.is_int() and rhs.is_int()):
+            return None
+        bias = modulus // 2 if predicate in self.SIGNED_ICMP else 0
+        reverse = predicate in self.GREATER_ICMP
+        if reverse:
+            lhs, rhs = rhs, lhs
+        strict = predicate in self.STRICT_ICMP
+        lo = self.integerResidueRanges(lhs, modulus, bias)[0][0]
+        hi = self.integerResidueRanges(rhs, modulus, bias)[-1][1]
+        left = self.restrictIntegerInterval(lhs, modulus, 0, hi - strict, bias)
+        right = self.restrictIntegerInterval(rhs, modulus, lo + strict, modulus - 1, bias)
+        return (right, left) if reverse else (left, right)
+
+    def integerOrder(self, cmp, predicate, lhs, rhs):
+        modulus = self.integerCmpModulus(cmp)
+        if (modulus is None or not (lhs.is_int() and rhs.is_int())
+                or self.intervalIsEmpty(lhs) or self.intervalIsEmpty(rhs)):
             return IntervalValue(0, 1)
-        if predicate == Predicate.ICMP_UGT:
-            return (lhs > rhs)
-        if predicate == Predicate.ICMP_UGE:
-            return (lhs >= rhs)
-        if predicate == Predicate.ICMP_ULT:
-            return (lhs < rhs)
-        return (lhs <= rhs)
+        # Rotating the residues by the sign bit puts signed values in order.
+        bias = modulus // 2 if predicate in self.SIGNED_ICMP else 0
+        if predicate in self.GREATER_ICMP:
+            lhs, rhs = rhs, lhs
+        strict = predicate in self.STRICT_ICMP
+        left = self.integerResidueRanges(lhs, modulus, bias)
+        right = self.integerResidueRanges(rhs, modulus, bias)
+        lo0, hi0 = left[0][0], left[-1][1]
+        lo1, hi1 = right[0][0], right[-1][1]
+        return IntervalValue(int(hi0 + strict <= lo1), int(lo0 + strict <= hi1))
+
+    def equalityModulus(self, cmp, lhs, rhs):
+        """Use ordinary interval equality where distinct integers cannot alias modulo the width."""
+        if not (lhs.is_int() and rhs.is_int()):
+            return None
+        modulus = self.integerCmpModulus(cmp)
+        if modulus is None:
+            return None
+        lower, upper = min(lhs.lb(), rhs.lb()), max(lhs.ub(), rhs.ub())
+        if not lower.is_infinity and not upper.is_infinity and int(upper) - int(lower) < modulus:
+            return None
+        return modulus
+
+    def integerEquality(self, cmp, predicate, lhs, rhs):
+        equal = predicate == Predicate.ICMP_EQ
+        if self.intervalIsEmpty(lhs) or self.intervalIsEmpty(rhs):
+            return IntervalValue(0, 1)
+        modulus = self.equalityModulus(cmp, lhs, rhs)
+        if modulus is None:
+            return lhs.eq_interval(rhs) if equal else lhs.ne_interval(rhs)
+        left, right = self.integerResidueRanges(lhs, modulus), self.integerResidueRanges(rhs, modulus)
+        may_equal = any(max(lo0, lo1) <= min(hi0, hi1) for lo0, hi0 in left for lo1, hi1 in right)
+        must_equal = len(left) == 1 and left == right and left[0][0] == left[0][1]
+        if equal:
+            return IntervalValue(int(must_equal), int(may_equal))
+        return IntervalValue(int(not may_equal), int(not must_equal))
+
+    def refineIntegerEquality(self, cmp, predicate, lhs, rhs):
+        modulus = self.equalityModulus(cmp, lhs, rhs)
+        if modulus is None:
+            return self.refineIntervalPair(predicate, lhs, rhs)
+        left, right = self.integerResidueRanges(lhs, modulus), self.integerResidueRanges(rhs, modulus)
+        if predicate == Predicate.ICMP_NE:
+            return (self.excludeEqualResidue(lhs, right, modulus),
+                    self.excludeEqualResidue(rhs, left, modulus))
+        r0, r1 = IntervalValue.bottom(), IntervalValue.bottom()
+        for lo0, hi0 in left:
+            for lo1, hi1 in right:
+                lower, upper = max(lo0, lo1), min(hi0, hi1)
+                if lower <= upper:
+                    r0.join_with(self.restrictIntegerInterval(lhs, modulus, lower, upper))
+                    r1.join_with(self.restrictIntegerInterval(rhs, modulus, lower, upper))
+        return r0, r1
+
+    def excludeEqualResidue(self, interval, other_ranges, modulus):
+        if len(other_ranges) != 1 or other_ranges[0][0] != other_ranges[0][1]:
+            return interval
+        value = other_ranges[0][0]
+        narrowed = self.restrictIntegerInterval(interval, modulus, 0, value - 1)
+        narrowed.join_with(self.restrictIntegerInterval(interval, modulus, value + 1, modulus - 1))
+        return narrowed
 
     @staticmethod
     def valueKind(value) -> str:
@@ -2648,36 +2580,26 @@ class AbstractExecution:
         v0 = abstract_state.getVar(op0.getId())
         v1 = abstract_state.getVar(op1.getId())
         if v0.isInterval() and v1.isInterval():
-            ###SVF SV-COMP-ADDITION
-            # Was IntervalValue(0) -- "definitely false"; [0,1] is the sound default.
-            res_val = IntervalValue(0, 1)
-
-        #Check both op0 and op1 instead of just op0
-        is_op0_int = abstract_state.getVar(op0.getId()).isInterval()
-        is_op1_int = abstract_state.getVar(op1.getId()).isInterval()
-        is_op0_addr = abstract_state.getVar(op0.getId()).isAddr()
-        is_op1_addr = abstract_state.getVar(op1.getId()).isAddr()
-
-        if is_op0_int and is_op1_int:
             res_val = IntervalValue(0)
             lhs = abstract_state[op0.getId()].getInterval()
             rhs = abstract_state[op1.getId()].getInterval()
             predicate = cmp.getPredicate()
-            if predicate == Predicate.ICMP_EQ or predicate == Predicate.FCMP_OEQ or predicate == Predicate.FCMP_UEQ:
+            if predicate in (Predicate.ICMP_EQ, Predicate.ICMP_NE):
+                res_val = self.integerEquality(cmp, predicate, lhs, rhs)
+            elif predicate in self.ORDERED_ICMP:
+                res_val = self.integerOrder(cmp, predicate, lhs, rhs)
+            elif predicate in (Predicate.FCMP_OEQ, Predicate.FCMP_UEQ):
                 res_val = lhs.eq_interval(rhs)
-            elif predicate == Predicate.ICMP_NE or predicate == Predicate.FCMP_ONE or predicate == Predicate.FCMP_UNE:
+            elif predicate in (Predicate.FCMP_ONE, Predicate.FCMP_UNE):
                 res_val = lhs.ne_interval(rhs)
-            elif predicate == Predicate.ICMP_SGT or predicate == Predicate.FCMP_OGT or predicate == Predicate.FCMP_UGT:
+            elif predicate in (Predicate.FCMP_OGT, Predicate.FCMP_UGT):
                 res_val = (lhs  > rhs)
-            elif predicate == Predicate.ICMP_SGE or predicate == Predicate.FCMP_OGE or predicate == Predicate.FCMP_UGE:
+            elif predicate in (Predicate.FCMP_OGE, Predicate.FCMP_UGE):
                 res_val = (lhs >= rhs)
-            elif predicate == Predicate.ICMP_SLT or predicate == Predicate.FCMP_OLT or predicate == Predicate.FCMP_ULT:
+            elif predicate in (Predicate.FCMP_OLT, Predicate.FCMP_ULT):
                 res_val = (lhs < rhs)
-            elif predicate == Predicate.ICMP_SLE or predicate == Predicate.FCMP_OLE or predicate == Predicate.FCMP_ULE:
+            elif predicate in (Predicate.FCMP_OLE, Predicate.FCMP_ULE):
                 res_val = (lhs <= rhs)
-            elif (predicate == Predicate.ICMP_UGT or predicate == Predicate.ICMP_UGE or
-                  predicate == Predicate.ICMP_ULT or predicate == Predicate.ICMP_ULE):
-                res_val = self.unsignedCompare(predicate, lhs, rhs)
             elif predicate == Predicate.FCMP_FALSE:
                 res_val = IntervalValue(0,0)
             elif predicate == Predicate.FCMP_TRUE:
@@ -2688,7 +2610,10 @@ class AbstractExecution:
             rhs = abstract_state[op1.getId()]
             predicate = cmp.getPredicate()
 
-            if predicate in [Predicate.ICMP_EQ, Predicate.FCMP_OEQ, Predicate.FCMP_UEQ]:
+            if pysvf.BlackHoleObjAddr in lhs.getAddrs() or pysvf.BlackHoleObjAddr in rhs.getAddrs():
+                res_val = IntervalValue(0, 1)
+
+            elif predicate in [Predicate.ICMP_EQ, Predicate.FCMP_OEQ, Predicate.FCMP_UEQ]:
                 if len(lhs.getAddrs()) == 1 and len(rhs.getAddrs()) == 1:
                     res_val = IntervalValue(lhs.equals(rhs))
                 else:
@@ -2751,7 +2676,7 @@ class AbstractExecution:
     def updateStateOnCall(self, call: pysvf.CallPE):
         node = call.getICFGNode()
         abstract_state = self.post_abs_trace[node]
-        ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+        ptr_offsets = self.post_ptr_offset_trace[node]
 
         result = None
         result_offset = None
@@ -2802,7 +2727,7 @@ class AbstractExecution:
             return
 
         abstract_state = self.post_abs_trace[node]
-        ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+        ptr_offsets = self.post_ptr_offset_trace[node]
 
         rhs_id = ret.getRHSVarID()
         lhs_id = ret.getLHSVarID()
@@ -2823,7 +2748,7 @@ class AbstractExecution:
     def updateStateOnSelect(self, select: pysvf.SelectStmt):
         node = select.getICFGNode()
         abstract_state = self.post_abs_trace[node]
-        ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+        ptr_offsets = self.post_ptr_offset_trace[node]
 
         res = select.getResId()
         tval = select.getTrueValue().getId()
@@ -2879,21 +2804,6 @@ class AbstractExecution:
 
 
 
-    """
-    Calculate the access offset for a given object ID and GEP statement.
-
-    This function determines the offset of a memory access relative to the base address
-    of an object. It handles different types of objects, including base objects, sub-objects
-    of aggregate objects, and dummy objects. The offset is calculated using the abstract
-    state and helper functions.
-
-    :param obj_id: The ID of the object being accessed.
-    :type obj_id: int
-    :param gep: The GEP (GetElementPtr) statement representing the memory access.
-    :type gep: pysvf.GepStmt
-    :return: The calculated access offset as an IntervalValue.
-    :rtype: pysvf.IntervalValue
-    """
     def _getGepByteOffset(self, gep: pysvf.GepStmt) -> pysvf.IntervalValue:
         """Return a GEP byte offset without violating SVF's typed-GEP precondition.
 
@@ -2930,33 +2840,24 @@ class AbstractExecution:
 
         return self.ae_manager.getGepByteOffset(gep)
 
-    def getAccessOffset(self, objId: int, gep: pysvf.GepStmt) -> pysvf.IntervalValue:
-        obj = self.svfir.getGNode(objId)
-        abstract_state = self.post_abs_trace[gep.getICFGNode()]
+    def backwardByteOffset(self, gep, state):
+        """Return a byte displacement that SVF's field-index lookup would clamp."""
+        try:
+            src = gep.getSrcPointeeType()
+        except RuntimeError:
+            return None  # Synthetic GEPs may lack a source pointee type.
+        if src is None or not src.isIntegerType() or src.getByteSize() != 1:
+            return None
+        indices = gep.getOffsetVarAndGepTypePairVec()
+        if len(indices) != 1:
+            return None
+        index = self._resolveIntervalOperand(state, indices[0][0])
+        if index is None or not index.is_int() or self.intervalIsEmpty(index):
+            return IntervalValue.top()
+        if index.lb() < pysvf.BoundedInt(0):
+            return index
+        return None
 
-        # Field-insensitive base object
-        if isinstance(obj, pysvf.BaseObjVar):
-            # Get base size
-            self.ae_manager.updateAbsState(gep.getICFGNode(), abstract_state)
-            access_offset = self._getGepByteOffset(gep)
-            return access_offset
-
-        # A sub-object of an aggregate object
-        elif isinstance(obj, pysvf.GepObjVar):
-            access_offset = (
-                    self.buf_overflow_helper.getGepObjOffsetFromBase(obj)
-                    + self._getGepByteOffset(gep)
-            )
-            return access_offset
-
-        else:
-            assert isinstance(obj, pysvf.DummyObjVar), "What other types of object?"
-            return pysvf.IntervalValue.top()
-
-
-
-    #TODO : Implement the state updates for Copy, Binary, Store, Load, Gep, Phi
-    # TODO: your code starts from here
     def _getCanonicalMemObjId(self, abstract_state: pysvf.AbstractState, addr: int) -> int:
         """Resolve a virtual memory address to a canonical memory object ID for offset tracking."""
         try:
@@ -2979,7 +2880,7 @@ class AbstractExecution:
         node = gep.getICFGNode()
         lhs = gep.getLHSVarID()
         rhs = gep.getRHSVarID()
-        ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+        ptr_offsets = self.post_ptr_offset_trace[node]
 
         if increment is None:
             increment = self._getGepByteOffset(gep)
@@ -2999,7 +2900,7 @@ class AbstractExecution:
         rhs = load.getRHSVarID()
 
         abstract_state = self.post_abs_trace[node]
-        ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+        ptr_offsets = self.post_ptr_offset_trace[node]
 
         # Loading an integer: result has no pointer offset.
         if not loaded.isAddr():
@@ -3059,15 +2960,22 @@ class AbstractExecution:
             abstract_state[lhs] = pysvf.AbstractValue(
                 pysvf.IntervalValue.top()
             )
-            self.post_ptr_offset_trace.setdefault(node, {})[lhs] = (
+            self.post_ptr_offset_trace[node][lhs] = (
                 pysvf.AbstractValue(pysvf.IntervalValue.top())
             )
             return
 
-        self.ae_manager.updateAbsState(node, abstract_state)
+        base = abstract_state.getVar(rhs)
+        backwards = self.backwardByteOffset(gep, abstract_state)
+        if backwards is not None or pysvf.BlackHoleObjAddr in base.getAddrs():
+            # A clamped field ID cannot establish the target of a backwards
+            # pointer step. Preserve both outcomes of a later comparison.
+            abstract_state[lhs] = AbstractValue(AddressValue({pysvf.NullMemAddr, pysvf.BlackHoleObjAddr}))
+            displacement = backwards if backwards is not None else IntervalValue.top()
+            self.updatePointerOffsetOnGep(gep, displacement)
+            return
 
-        # Compute this once.  Synthetic ExternalAPI GEPs have no pointee type,
-        # so the helper returns Top and deliberately avoids SVF's aborting API.
+        self.ae_manager.updateAbsState(node, abstract_state)
         offset = self._getGepByteOffset(gep)
 
         # Create SVF's symbolic address for the derived pointer.
@@ -3079,7 +2987,15 @@ class AbstractExecution:
 
         if len(gep_addresses) == 0:
             # Fallback to the RHS base addresses when C++ getGepObjAddrs returns empty
-            abstract_state[lhs] = abstract_state.getVar(rhs).clone()
+            if not offset.is_zero() and any(addr == 0 or abstract_state.isNullMem(addr)
+                                            for addr in base.getAddrs()):
+                # With no symbolic target, a nonzero offset from null is not
+                # known to be null. Keep both null and unknown address outcomes.
+                gep_addresses = base.getAddrs().clone()
+                gep_addresses.join_with(AddressValue({pysvf.NullMemAddr, pysvf.BlackHoleObjAddr}))
+                abstract_state[lhs] = AbstractValue(gep_addresses)
+            else:
+                abstract_state[lhs] = base.clone()
         else:
             abstract_state[lhs] = pysvf.AbstractValue(gep_addresses)
             try:
@@ -3096,23 +3012,39 @@ class AbstractExecution:
 
         self.updatePointerOffsetOnGep(gep, offset)
 
-    #TODO: your code starts from here
     def updateStateOnStore(self, store: pysvf.StoreStmt):
         node = store.getICFGNode()
         abstract_state = self.post_abs_trace[node]
-        ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+        ptr_offsets = self.post_ptr_offset_trace[node]
 
         lhs = store.getLHSVarID() # Memory location
         rhs = store.getRHSVarID() # Value being stored
         rhs_init = self.pointerInitState(node, rhs)
 
         self.checkMemorySafety(node, lhs)
-        self.checkBufferOverflow(node, lhs, self.accessWidth(store.getRHSVar()))
+        width = self.accessWidth(store.getRHSVar())
+        self.checkBufferOverflow(node, lhs, width)
 
         if abstract_state.getVar(lhs).isAddr():
             value = abstract_state[rhs]
-            needs_weak = self.needsWeakUpdate(abstract_state, abstract_state[lhs].getAddrs())
             target_addrs = list(abstract_state[lhs].getAddrs())
+            if pysvf.BlackHoleObjAddr in target_addrs:
+                # The write may hit any mutable cell and may overlap only part
+                # of it, so joining the RHS into a single symbolic cell is unsafe.
+                self.forgetMemory(node)
+                return
+            needs_weak = self.needsWeakUpdate(abstract_state, target_addrs)
+
+            if self.nondet_cell_ranges is not None:
+                offset = ptr_offsets.get(lhs)
+                stored_bytes = (offset.getInterval() + IntervalValue(0, width - 1)
+                                if offset is not None and offset.isInterval() else IntervalValue.top())
+                for address in target_addrs:
+                    obj_id = abstract_state.getIDFromAddr(address)
+                    if obj_id in self.nondet_cell_ranges:
+                        self.nondet_cell_ranges[obj_id].join_with(stored_bytes)
+                    else:
+                        self.nondet_cell_ranges[obj_id] = stored_bytes.clone()
 
             if needs_weak:
                 value = value.clone()
@@ -3196,7 +3128,6 @@ class AbstractExecution:
                 return True
         return False
 
-    #TODO: your code starts from here
     # Find the comparison predicates in "class BinaryOPStmt:OpCode" under SVF/svf/include/SVFIR/SVFStatements.h
     # You are required to handle predicates (The program is assumed to have signed ints and also interger-overflow-free),
     # including Add, FAdd, Sub, FSub, Mul, FMul, SDiv, FDiv, UDiv, SRem, FRem, URem, Xor, And, Or, AShr, Shl, LShr
@@ -3223,7 +3154,7 @@ class AbstractExecution:
         try:
             node = binary.getICFGNode()
             abstract_state = self.post_abs_trace[node]
-            ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+            ptr_offsets = self.post_ptr_offset_trace[node]
             lhs = binary.getResId()
             op1 = binary.getOpVar(0)
             op2 = binary.getOpVar(1)
@@ -3348,7 +3279,6 @@ class AbstractExecution:
         return loaded
 
 
-    #TODO: your code starts from here
     def updateStateOnLoad(self, load: pysvf.LoadStmt):
         node = load.getICFGNode()
         abstract_state = self.post_abs_trace[node]
@@ -3372,7 +3302,8 @@ class AbstractExecution:
                         states.append(
                             PointerInit.INITIALIZED
                             if obj_id in abstract_state.getLocToVal()
-                            else PointerInit.UNINITIALIZED
+                            else self.post_pointer_init_trace.get(node, {}).get(
+                                self.UNKNOWN_MEMORY_WRITE, PointerInit.UNINITIALIZED)
                         )
             if states:
                 loaded_init = states[0]
@@ -3383,8 +3314,10 @@ class AbstractExecution:
         self.checkMemorySafety(node, rhs)
         self.checkBufferOverflow(node, rhs, self.accessWidth(load.getLHSVar()))
 
-        # Invalid/non-pointer RHS: conservatively make result unknown
-        if not abstract_state.getVar(rhs).isAddr():
+        # SVF cannot supply the value of a cell at an unknown address, even
+        # if the same pointer also has a known symbolic target.
+        pointer = abstract_state.getVar(rhs)
+        if not pointer.isAddr() or pysvf.BlackHoleObjAddr in pointer.getAddrs():
             abstract_state[lhs] = pysvf.AbstractValue(pysvf.IntervalValue.top())
             self.setPointerInitState(node, lhs, loaded_init)
             return
@@ -3396,22 +3329,54 @@ class AbstractExecution:
         self.setPointerInitState(node, lhs, loaded_init)
         self.updatePointerOffsetOnLoad(load, loaded)
 
-    #TODO: your code starts from here
+    def integerCastInterval(self, copy, kind, interval):
+        if self.intervalIsEmpty(interval):
+            return IntervalValue.bottom()
+        if not interval.is_int():
+            return IntervalValue.top()
+
+        result_id = copy.getLHSVarID()
+        if result_id not in self.integer_cast_moduli:
+            # Use the LLVM width, including for non-byte-sized types such as i7.
+            match = re.search(
+                r"= (?:trunc|zext|sext)(?: (?:nuw|nsw|nneg))* i([1-9][0-9]*)\b"
+                r"[^\n]*? to i([1-9][0-9]*)\b(?=,|\s*\{|\s*$)",
+                copy.getLHSVar().toString(),
+            )
+            width = int(match[2 if kind == CopyKind.TRUNC else 1]) if match else 0
+            self.integer_cast_moduli[result_id] = 1 << width if 0 < width <= 64 else None
+        modulus = self.integer_cast_moduli[result_id]
+        if modulus is None:
+            return IntervalValue.top()
+
+        # i1 values used directly in branches use the numeric encoding 0/1.
+        signed = kind == CopyKind.SEXT or (kind == CopyKind.TRUNC and modulus > 2)
+        bias = modulus // 2 if signed else 0
+        ranges = self.integerResidueRanges(interval, modulus, bias)
+        lower, upper = ranges[0][0] - bias, ranges[-1][1] - bias
+        if upper >= 1 << 63:
+            return IntervalValue.top()
+        return IntervalValue(lower, upper)
+
     def updateStateOnCopy(self, copy: pysvf.CopyStmt):
         node = copy.getICFGNode()
         abstract_state = self.post_abs_trace[node]
-        ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+        ptr_offsets = self.post_ptr_offset_trace[node]
 
         lhs = copy.getLHSVarID()
         rhs = copy.getRHSVarID()
 
         rhs_val = abstract_state.getVar(rhs)
-        if copy.isZext() and rhs_val.isInterval():
-            iv = rhs_val.getInterval()
-            if not iv.isBottom() and iv.lb() < pysvf.BoundedInt(0):
-                abstract_state[lhs] = AbstractValue(IntervalValue.top())
-            else:
-                abstract_state[lhs] = rhs_val.clone()
+        kind = copy.getCopyKind()
+        if kind == CopyKind.PTRTOINT and self.isNullRelativeCast(copy):
+            # SVF's field offsets can omit alignment padding, so this cast
+            # yields an unknown integer rather than a symbolic pointer or an
+            # exact byte count based on the SVF layout.
+            abstract_state[lhs] = AbstractValue(IntervalValue.top())
+            ptr_offsets.pop(lhs, None)
+            return
+        if kind in (CopyKind.ZEXT, CopyKind.SEXT, CopyKind.TRUNC) and rhs_val.isInterval():
+            abstract_state[lhs] = AbstractValue(self.integerCastInterval(copy, kind, rhs_val.getInterval()))
         elif not (copy.isZext() or copy.isSext() or copy.isValueCopy()) and rhs_val.isInterval():
             iv = rhs_val.getInterval()
             lhs_type = copy.getLHSVar().getType()
@@ -3433,12 +3398,18 @@ class AbstractExecution:
             node, lhs, self.pointerInitState(node, rhs)
         )
 
+    @staticmethod
+    def isNullRelativeCast(copy):
+        """Recognize ptrtoint of a null-based GEP, as used in offsetof macros."""
+        edges = copy.getRHSVar().getInEdges()
+        return (len(edges) == 1 and isinstance(edges[0], pysvf.GepStmt)
+                and edges[0].getRHSVar().isConstNullPtrValVar())
 
-    # TODO: your code starts from here
+
     def updateStateOnPhi(self, phi: pysvf.PhiStmt):
         node = phi.getICFGNode()
         abstract_state = self.post_abs_trace[node]
-        ptr_offsets = self.post_ptr_offset_trace.setdefault(node, {})
+        ptr_offsets = self.post_ptr_offset_trace[node]
 
         lhs = phi.getResId()
         result = None
@@ -3483,17 +3454,6 @@ class AbstractExecution:
         if result_init is not None:
             self.setPointerInitState(node, lhs, result_init)
 
-    """
-    Detect buffer overflows in the given statement.
-
-    TODO: handle GepStmt `lhs = rhs + off` and detect buffer overflow
-    Step 1: For each `obj in pts(rhs)`, get the size of allocated baseobj (entire mem object) via `obj_size = svfir->getBaseObj(objId)->getByteSizeOfObj();`
-    There is a buffer overflow if `accessOffset.ub() >= obj_size`, where accessOffset is obtained via `getAccessOffset`
-    Step 2: invoke `reportBufOverflow` with the current ICFGNode if an overflow is detected
-
-    :param stmt: The statement to analyze for buffer overflows.
-    :type stmt: pysvf.SVFStmt
-    """
     def _getObjByteSizeInterval(self, base_obj: pysvf.BaseObjVar) -> Optional[pysvf.IntervalValue]:
         """Return the byte size of base_obj as an IntervalValue, or None if unknown."""
         obj_id = base_obj.getId()
@@ -3627,63 +3587,8 @@ class AbstractExecution:
         elif may_overflow:
             self.recordMemoryGap(f"May buffer overflow at node {node.getId()} with offset {current_offset}", node)
 
-    def bufOverflowDetection(self, stmt: pysvf.SVFStmt):
-        if not isinstance(stmt.getICFGNode(), pysvf.CallICFGNode):
-            if isinstance(stmt, pysvf.GepStmt):
-                abstract_state = self.post_abs_trace[stmt.getICFGNode()]
-                lhs = stmt.getLHSVarID()
-                rhs = stmt.getRHSVarID()
-
-                try:
-                    self.ae_manager.updateAbsState(stmt.getICFGNode(), abstract_state)
-                    offset = self._getGepByteOffset(stmt)
-                    self.buf_overflow_helper.updateGepObjOffsetFromBase(
-                        abstract_state, abstract_state[lhs].getAddrs(), abstract_state[rhs].getAddrs(), offset
-                    )
-                except Exception:
-                    pass
-
-                for addr in abstract_state[rhs].getAddrs():
-                    if addr == 0 or abstract_state.isNullMem(addr):
-                        continue
-                    obj_id = abstract_state.getIDFromAddr(addr)
-
-                    try:
-                        obj = self.svfir.getGNode(obj_id)
-
-                        base_obj = self.svfir.getBaseObject(obj_id)
-                        access_offset = self.getAccessOffset(obj_id, stmt)
-                        obj_size = base_obj.getByteSizeOfObj()
-
-                        if not base_obj:
-                            continue
-
-                        if isinstance(access_offset, pysvf.IntervalValue) and not access_offset.isBottom():
-                            # Explicitly flag completely unconstrained offsets (`Top`) from elements like rand()
-                            if access_offset.isTop() or int(access_offset.ub()) >= obj_size:
-                                msg = "Buffer overflow detected. Objsize: {}, but try to access offset {}".format(obj_size, access_offset)
-                                self.buf_overflow_helper.reportBufOverflow(stmt.getICFGNode(), msg)
-                                self.results["bufferoverflow"].append(stmt)
-                    except RuntimeError:
-                        continue
-
-    """
-    Handle external function calls and update the abstract state.
-
-    This function processes specific external function calls, such as `mem_insert` and `str_insert`,
-    to ensure that buffer overflows are detected and prevented. It checks the constraints on the
-    buffer size and access offsets based on the function arguments.
-
-    TODO: Steps:
-    1. For `mem_insert`:
-       - Validate that the buffer size is greater than or equal to the sum of the position and data size.
-    2. For `str_insert`:
-       - Validate that the buffer size is greater than or equal to the sum of the position and the length of the string.
-
-    :param ext_call_node: The call node representing the external function call.
-    :type ext_call_node: pysvf.CallICFGNode
-    """
     def updateStateOnExtCall(self, extCallNode: pysvf.CallICFGNode):
+        """Model allocation, deallocation, and the buffer insertion stubs."""
         # Get function name
         func_name = extCallNode.getCalledFunction().getName()
 
@@ -3692,7 +3597,6 @@ class AbstractExecution:
             self.node_to_alloc_state[extCallNode] = {}
 
         # Handle external calls
-        # TODO: handle external calls
         # void mem_insert(void *buffer, const void *data, size_t data_size, size_t position);
         if func_name == "mem_insert":
             # void mem_insert(void *buffer, const void *data, size_t data_size, size_t position);
@@ -3713,7 +3617,6 @@ class AbstractExecution:
                     self.buf_overflow_helper.reportBufOverflow(extCallNode, msg)
                 else:
                     self.buf_overflow_helper.handleMemcpy(abstract_state, extCallNode.getArgument(0), extCallNode.getArgument(1), abstract_state[data_size_id].getInterval(), abstract_state[position_id].getInterval().getIntNumeral(), extCallNode)
-        # TODO: handle external calls
         # void str_insert(void *buffer, const void *data, size_t position);
         elif func_name == "str_insert":
             # void str_insert(void *buffer, const void *data, size_t position);
@@ -3736,7 +3639,7 @@ class AbstractExecution:
 
         elif func_name in ["malloc", "calloc", "realloc", "alloca", "__builtin_alloca"]:
             abstract_state = self.post_abs_trace[extCallNode]
-            ptr_offsets = self.post_ptr_offset_trace.setdefault(extCallNode, {})
+            ptr_offsets = self.post_ptr_offset_trace[extCallNode]
             if func_name == "realloc" and extCallNode.getActualParms():
                 old_arg_id = extCallNode.getArgument(0).getId()
                 old_arg_val = abstract_state[old_arg_id]
@@ -3746,8 +3649,11 @@ class AbstractExecution:
                             old_obj_id = abstract_state.getIDFromAddr(old_addr)
                             old_base = self.svfir.getBaseObject(old_obj_id)
                             if old_base is not None and old_base.isHeap():
-                                self.post_lifetime_trace[extCallNode][old_base.getId()] = Lifetime.FREED
-                                self.addNativeFreedObject(abstract_state, old_base)
+                                lifetime = self.post_lifetime_trace[extCallNode]
+                                # Failure leaves the original allocation live.
+                                # Keep its contents and do not mark it natively freed.
+                                if lifetime.get(old_base.getId()) != Lifetime.FREED:
+                                    lifetime[old_base.getId()] = Lifetime.MAY_FREED
 
             if extCallNode.getRetICFGNode() is None or extCallNode.getRetICFGNode().getActualRet() is None:
                 self.resumeAfterUnanalysedCall(extCallNode)
@@ -3794,7 +3700,10 @@ class AbstractExecution:
             if heap_obj_id is not None:
                 # 3. Mint the address and assign it to the return variable
                 alloc_addr = self.getVirtualMemAddress(heap_obj_id)
-                abstract_state[lhs_id] = pysvf.AbstractValue(pysvf.AddressValue(alloc_addr))
+                addresses = {alloc_addr}
+                if func_name in ("malloc", "calloc", "realloc"):
+                    addresses.add(pysvf.NullMemAddr)
+                abstract_state[lhs_id] = pysvf.AbstractValue(pysvf.AddressValue(addresses))
 
                 # Compute dynamic allocation byte size interval
                 alloc_size_iv = pysvf.IntervalValue.top()
@@ -3845,7 +3754,7 @@ class AbstractExecution:
             abstract_state = self.post_abs_trace[extCallNode]
             lifetime_state = self.post_lifetime_trace[extCallNode]
             alloc_count_state = self.post_alloc_count_trace[extCallNode]
-            ptr_offsets = self.post_ptr_offset_trace.setdefault(extCallNode, {})
+            ptr_offsets = self.post_ptr_offset_trace[extCallNode]
 
             arg_id = extCallNode.getArgument(0).getId()
             arg_val = abstract_state[arg_id]
@@ -3968,17 +3877,6 @@ class AbstractExecution:
 
 
 
-    """
-    Handle ICFG nodes in a cycle using widening and narrowing operators.
-
-    This function implements abstract interpretation for cycles in the ICFG using widening and narrowing
-    operators to ensure termination. It processes all ICFG nodes within a cycle and implements
-    widening-narrowing iteration to reach fixed points twice: once for widening (to ensure termination)
-    and once for narrowing (to improve precision).
-
-    :param cycle: The WTO cycle containing ICFG nodes to be processed
-    :type cycle: ICFGWTOCycle
-    """
     def loopThresholds(self, function):
         if not self.threshold_widening:
             return ()
@@ -4053,6 +3951,7 @@ class AbstractExecution:
         return widened
 
     def handleICFGCycle(self, cycle: ICFGWTOCycle):
+        """Analyse a cycle to a fixpoint before replaying deferred memory checks."""
         self.registerLoopStackObjects(cycle)
         head = cycle.head.node
         thresholds = self.loopThresholds(head.getFun())
@@ -4076,8 +3975,7 @@ class AbstractExecution:
 
             pre_iteration_ptr_offsets = {}
             if iteration > 0 and head in self.post_ptr_offset_trace:
-                for k, v in self.post_ptr_offset_trace[head].items():
-                    pre_iteration_ptr_offsets[k] = v.clone()
+                pre_iteration_ptr_offsets = self.post_ptr_offset_trace[head].copy()
 
             # 2. Evaluate head node
             self.handleICFGNode(head)
@@ -4098,7 +3996,6 @@ class AbstractExecution:
                     if iteration >= widen_delay:
                         # --- WIDENING PHASE ---
                         self.post_abs_trace[head] = self.widenLoopState(pre_iteration_as, cur_iteration_as, thresholds)
-                        self.ae_manager.updateAbsState(head, self.post_abs_trace[head])
 
                         ptr_stable = (len(pre_iteration_ptr_offsets) == len(cur_iteration_ptr_offsets))
 
@@ -4149,7 +4046,6 @@ class AbstractExecution:
                 else:
                     # --- NARROWING PHASE ---
                     self.post_abs_trace[head] = pre_iteration_as.narrowing(cur_iteration_as)
-                    self.ae_manager.updateAbsState(head, self.post_abs_trace[head])
 
                     ptr_stable = (len(pre_iteration_ptr_offsets) == len(cur_iteration_ptr_offsets))
                     for vid, cur_val in list(cur_iteration_ptr_offsets.items()):
@@ -4226,10 +4122,9 @@ class AbstractExecution:
             self.results["nulldereference"].append(node)
             return
 
-        # 2. Null Pointer Dereference Check (Interval representation)
-        if ptr_val.isInterval():
-            interval = ptr_val.getInterval()
-            if interval.is_zero():
+        # 2. An interval or unknown target cannot establish pointer validity.
+        if ptr_val.isInterval() or (ptr_val.isAddr() and pysvf.BlackHoleObjAddr in ptr_val.getAddrs()):
+            if ptr_val.isInterval() and not ptr_val.isAddr() and ptr_val.getInterval().is_zero():
                 msg = "Null pointer dereference detected (Interval 0)."
                 self.buf_overflow_helper.reportNullDereference(node, msg)
                 self.results["nulldereference"].append(node)

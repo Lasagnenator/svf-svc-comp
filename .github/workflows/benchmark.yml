@@ -44,6 +44,9 @@ jobs:
       - name: Run tester unit tests
         run: python -m unittest tests.test_tester -v
 
+      - name: Run array precision unit tests
+        run: python -m unittest tests.test_array_precision -v
+
   benchmark-sample:
     runs-on: ubuntu-26.04
     needs: unit-tests
@@ -138,7 +141,7 @@ jobs:
           else
             validation_args=(--no-validate)
           fi
-          python tests/tester.py "$BENCH_DIR" "$PWD" \
+          python -u tests/tester.py "$BENCH_DIR" "$PWD" \
             --category reachsafety \
             --category memsafety \
             --sample-count "$SAMPLE_COUNT" \

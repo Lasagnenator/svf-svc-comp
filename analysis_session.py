@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import subprocess
 import tempfile
-from typing import Generator, Any
+from typing import Generator, Any, TextIO
 
 import pysvf
 
@@ -22,6 +22,8 @@ class AnalysisSession:
     pag: pysvf.SVFIR
     ae: AbstractExecution
     input_line_count: int
+    source_path: str
+    input_size: int
 
 
 @dataclass
@@ -62,37 +64,37 @@ def get_configuration(args: Namespace) -> Configuration:
     )
 
 
-def _compile_input(input_path: str | Path, llvm_path: str, bits: str) -> int:
+def _compile_input(input_path: str | Path, llvm_path: str, bits: str,
+                   working_source: TextIO) -> tuple[int, int]:
     with open(input_path) as source:
         c_code = source.read()
     generated_code = c_code + nondet.generate_nondet(c_code)
 
-    with tempfile.NamedTemporaryFile("w", suffix=".c") as working_source:
-        working_source.write(generated_code)
-        working_source.flush()
-        log("Generated file:", category=Log.SETUP)
-        log(generated_code, category=Log.SETUP)
+    working_source.write(generated_code)
+    working_source.flush()
+    log("Generated file:", category=Log.SETUP)
+    log(generated_code, category=Log.SETUP)
 
-        # Older SV-COMP tasks need these diagnostics demoted and a higher bracket limit.
-        command = [
-            "clang-21", f"-m{bits}", "-S", "-O0", "-fno-discard-value-names",
-            "-g", "-emit-llvm", "-Wno-error=int-conversion",
-            "-Wno-error=implicit-function-declaration",
-            "-Wno-error=incompatible-function-pointer-types", "-fbracket-depth=1024",
-            "-o", llvm_path, working_source.name,
-        ]
-        log(f"Running clang with command: {' '.join(command)}", category=Log.SETUP)
-        try:
-            returncode = subprocess.run(command).returncode
-        except OSError as exc:
-            raise ClangError(f"Could not run clang-21: {exc}") from exc
+    # Older SV-COMP tasks need these diagnostics demoted and a higher bracket limit.
+    command = [
+        "clang-21", f"-m{bits}", "-S", "-O0", "-fno-discard-value-names",
+        "-g", "-emit-llvm", "-Wno-error=int-conversion",
+        "-Wno-error=implicit-function-declaration",
+        "-Wno-error=incompatible-function-pointer-types", "-fbracket-depth=1024",
+        "-o", llvm_path, working_source.name,
+    ]
+    log(f"Running clang with command: {' '.join(command)}", category=Log.SETUP)
+    try:
+        returncode = subprocess.run(command).returncode
+    except OSError as exc:
+        raise ClangError(f"Could not run clang-21: {exc}") from exc
 
-        log(f"Clang exited with code {returncode}.", category=Log.SETUP)
-        if returncode != 0:
-            raise ClangError(f"Clang failed to output {llvm_path}.", returncode)
+    log(f"Clang exited with code {returncode}.", category=Log.SETUP)
+    if returncode != 0:
+        raise ClangError(f"Clang failed to output {llvm_path}.", returncode)
 
     # Witnesses must not point into the appended nondet definitions.
-    return len(c_code.splitlines())
+    return len(c_code.splitlines()), len(c_code.encode())
 
 
 @contextmanager
@@ -108,7 +110,9 @@ def analysis_session(
     """
     with ExitStack() as stack:
         llvm_file = stack.enter_context(tempfile.NamedTemporaryFile(suffix=".ll"))
-        input_line_count = _compile_input(config.input_file_path, llvm_file.name, config.bits)
+        source = stack.enter_context(tempfile.NamedTemporaryFile("w", suffix=".c"))
+        input_line_count, input_size = _compile_input(
+            config.input_file_path, llvm_file.name, config.bits, source)
 
         try:
             pysvf.buildSVFModule([llvm_file.name])
@@ -125,4 +129,4 @@ def analysis_session(
         except Exception as exc:
             raise AESetupError("Could not initialize abstract execution.") from exc
 
-        yield AnalysisSession(pag, ae, input_line_count)
+        yield AnalysisSession(pag, ae, input_line_count, source.name, input_size)

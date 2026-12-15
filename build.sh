@@ -9,11 +9,15 @@ archive="$dist/svf-svc.zip"
 runtime_files=(
     AbstractInterpretation.py
     analysis_session.py
+    array_precision.py
     cfl_reachability.py
     generate_witness.py
     invariants.py
     nondet.py
     property_evaluation.py
+    post_analysis.py
+    shared_aux_maps.py
+    shared_post_states.py
     svf_run.py
     util.py
     violations.py

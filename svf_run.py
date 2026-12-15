@@ -7,7 +7,8 @@ from util import *
 from AbstractInterpretation import AnalysisIncomplete, UnknownException
 
 from analysis_session import get_configuration, analysis_session, Configuration, ClangError, SVFSetupError, AESetupError
-from property_evaluation import evaluate_property
+from post_analysis import refine_decision
+from property_evaluation import DecisionStatus, PropertyDecision, evaluate_property
 from witness_export import export_witness
 
 def main():
@@ -52,7 +53,6 @@ def main():
 
 
 def run_svf(config: Configuration):
-
     threshold_widening = config.prop == Property.REACH_SAFETY
     stop_on_gap = config.prop in (Property.MEM_SAFETY, Property.MEM_CLEANUP)
 
@@ -60,13 +60,15 @@ def run_svf(config: Configuration):
         try:
             session.ae.analyse()
         except (AnalysisIncomplete, UnknownException) as exc:
-            report_unknown(exc)
-            return
+            log_exception(exc)
+            decision = PropertyDecision(DecisionStatus.UNKNOWN, "Unknown")
         except Exception as exc:
             log_exception(exc)
             fail("ERROR(AE)")
+        else:
+            decision = evaluate_property(config, session)
 
-        decision = evaluate_property(config, session)
+        decision = refine_decision(config, session, decision)
         print(decision.verdict)
         export_witness(config, session, decision)
     # Do NOT access session objects outside the `with` block.
