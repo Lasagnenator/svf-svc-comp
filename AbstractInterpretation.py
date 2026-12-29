@@ -2815,8 +2815,8 @@ class AbstractExecution:
         Those statements do not have a source pointee type, and
         AbstractInterpretation::getGepByteOffset eventually calls
         AccessPath::computeConstantByteOffset, which aborts the process when the
-        type is missing.  An unknown offset is conservative for these GEPs: keep
-        the derived pointer targets, but do not claim a precise byte position.
+        type is missing.  A single untyped zero index has zero displacement.
+        Otherwise, keep the derived pointer targets with an unknown offset.
         """
         node = gep.getICFGNode()
         node_id = node.getId() if node is not None else "unknown"
@@ -2834,6 +2834,15 @@ class AbstractExecution:
             and isinstance(node, pysvf.CallICFGNode)
         )
         if is_external_api_gep:
+            # Synthetic base-address GEPs (such as realloc) have
+            # one untyped zero index, so their byte displacement is known.
+            indices = gep.getOffsetVarAndGepTypePairVec()
+            if len(indices) == 1:
+                index, index_type = indices[0]
+                if (index_type is None and isinstance(index, pysvf.ConstIntValVar)
+                        and index.getSExtValue() == 0):
+                    return pysvf.IntervalValue(0, 0)
+
             reason = (
                 f"Cannot compute byte offset for untyped ExternalAPI GEP "
                 f"at node {node_id}"
