@@ -11,6 +11,7 @@ import subprocess
 import shutil
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -491,23 +492,32 @@ class WitnessExportTests(unittest.TestCase):
 
 class TesterUnitTests(unittest.TestCase):
     def test_peak_memory_is_per_run_and_captured_by_poll(self):
-        peaks = []
-        for allocation in (96 * 1024 * 1024, 0):
-            with tester.MeasuredPopen(
-                    [sys.executable, "-c", f"data = bytearray({allocation})"],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
-                process.communicate(timeout=10)
-                self.assertEqual(process.poll(), 0)
-                self.assertIsNotNone(process.peak_memory_mib)
-                peaks.append(process.peak_memory_mib)
-        self.assertGreater(peaks[0], peaks[1] + 32)
+        command = [sys.executable, "-c", "pass"]
+        with (tester.MeasuredPopen(command) as polled,
+              tester.MeasuredPopen(command) as waited):
+            real_wait4 = tester.os.wait4
+            rss_units_per_mib = 1024 ** 2 if sys.platform == "darwin" else 1024
+            rss_by_pid = {polled.pid: 128 * rss_units_per_mib,
+                          waited.pid: 12 * rss_units_per_mib}
 
-        with tester.MeasuredPopen([sys.executable, "-c", "pass"]) as process:
-            with mock.patch.object(tester.os, "wait4", wraps=tester.os.wait4) as wait:
-                process.poll()
-                wait.assert_called_once_with(process.pid, tester.os.WNOHANG)
-            process.wait(timeout=10)
-            self.assertGreater(process.peak_memory_mib, 0)
+            def wait4_with_controlled_rss(pid, flags):
+                reaped_pid, status, usage = real_wait4(pid, flags)
+                if reaped_pid:
+                    # Keep real reaping and exit status; RSS can depend on the parent.
+                    usage = SimpleNamespace(ru_maxrss=rss_by_pid[reaped_pid])
+                return reaped_pid, status, usage
+
+            with mock.patch.object(tester.os, "wait4", side_effect=wait4_with_controlled_rss) as wait4:
+                deadline = time.monotonic() + 10
+                while polled.poll() is None:
+                    if time.monotonic() >= deadline:
+                        self.fail("child did not exit while polling")
+                    time.sleep(0.01)
+                wait4.assert_called_with(polled.pid, tester.os.WNOHANG)
+                self.assertEqual(polled.returncode, 0)
+                self.assertEqual(waited.wait(timeout=10), 0)
+                self.assertEqual(polled.peak_memory_mib, 128.0)
+                self.assertEqual(waited.peak_memory_mib, 12.0)
 
     def make_task(self, identity, property_name="reach", data_model="LP64", expected=True):
         return tester.Task(
