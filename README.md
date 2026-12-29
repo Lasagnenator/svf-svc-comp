@@ -156,7 +156,7 @@ Benchmark selection covers the supported meta categories: reach-safety, memory-s
 
 ### Continuous integration
 
-`.github/workflows/benchmark.yml` runs on all pushes and pull requests. It executes the tester unit
+`.github/workflows/benchmark.yml` runs on all commits. It executes the tester unit
 tests, smoketest, then runs a small benchmark with the seed based on the commit hash. Full logs are available as an artifact.
 
 Use the GitHub Actions menu to manually run a larger sample with or without witness validation.
